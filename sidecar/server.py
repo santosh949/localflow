@@ -114,49 +114,6 @@ def extract_word_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
     return learned
 
 
-def _encode_pcm16k_to_wav(pcm: np.ndarray) -> bytes:
-    """Encode float32 [-1, 1] mono 16 kHz PCM into 16-bit WAV bytes."""
-    clipped = np.clip(pcm, -1.0, 1.0)
-    int16_pcm = (clipped * 32767.0).astype(np.int16)
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(16000)
-        wf.writeframes(int16_pcm.tobytes())
-    return buf.getvalue()
-
-
-def _groq_stt_transcribe(pcm: np.ndarray, initial_prompt: str) -> str | None:
-    """Transcribe via Groq whisper-large-v3-turbo; returns None on failure/no key."""
-    rms = float(np.sqrt(np.mean(np.square(pcm.astype(np.float32, copy=False)))))
-    if rms < 0.006:
-        return ""
-    keys = [k for k in (getattr(formatter, "groq_api_key", ""), getattr(formatter, "groq_api_key_2", "")) if k]
-    if not keys:
-        return None
-    import httpx
-    wav_bytes = _encode_pcm16k_to_wav(pcm)
-    for key in keys:
-        try:
-            with httpx.Client(timeout=8.0) as client:
-                resp = client.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {key}"},
-                    data={
-                        "model": "whisper-large-v3-turbo",
-                        "language": "en",
-                        "prompt": initial_prompt[:800],
-                    },
-                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
-                )
-                if resp.status_code == 200:
-                    return str(resp.json().get("text", "")).strip()
-        except Exception:
-            continue
-    return None
-
-
 def decode_wav_to_pcm16k(wav_bytes: bytes) -> np.ndarray:
     """Decode 16-bit mono WAV bytes into float32 numpy array in [-1, 1]."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -203,9 +160,7 @@ async def transcribe_audio(
         dict_terms = [d["written_form"] for d in storage.list_dictionary()[:25]]
         base_terms = ["Groq API", "LocalFlow", "Tauri", "Rust", "Python", "FastAPI", "Ollama", "CUDA"]
         prompt_hint = ", ".join(dict.fromkeys(base_terms + dict_terms))
-        raw_text = None if prefer_local else _groq_stt_transcribe(trimmed, prompt_hint)
-        if raw_text is None:
-            raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint)
+        raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -244,10 +199,7 @@ def _transcribe_wav_bytes(wav_bytes: bytes, prev_context: str = "") -> tuple[str
     prompt_hint = ", ".join(dict.fromkeys(base_terms + dict_terms))
     if prev_context.strip():
         prompt_hint = f"{prompt_hint}. {prev_context.strip()[-250:]}"
-    raw_text = _groq_stt_transcribe(trimmed, prompt_hint)
-    if raw_text is None:
-        raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint)
-    return raw_text, audio_ms
+    return stt.transcribe(trimmed, initial_prompt=prompt_hint), audio_ms
 
 
 @app.post("/stream/start")
