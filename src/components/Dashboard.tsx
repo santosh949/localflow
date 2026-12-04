@@ -203,6 +203,19 @@ export function Dashboard() {
   };
 
   useEffect(() => {
+    if (!GITHUB_REPO) return;
+    fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        const tag = String(rel?.tag_name || "").replace(/^v/, "");
+        if (tag && tag !== APP_VERSION && rel?.html_url) {
+          setUpdateInfo({ tag: `v${tag}`, url: String(rel.html_url) });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     loadData();
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke("update_settings", {
@@ -212,17 +225,6 @@ export function Dashboard() {
       audioChime,
     }).catch(() => {});
     invoke("set_hotkey", { vk: hotkeyVk }).catch(() => {});
-    if (GITHUB_REPO) {
-      fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((rel) => {
-          const tag = String(rel?.tag_name || "").replace(/^v/, "");
-          if (tag && tag !== APP_VERSION && rel?.html_url) {
-            setUpdateInfo({ tag: `v${tag}`, url: String(rel.html_url) });
-          }
-        })
-        .catch(() => {});
-    }
     const timer = setInterval(loadData, 4000);
     return () => clearInterval(timer);
   }, [query]);
