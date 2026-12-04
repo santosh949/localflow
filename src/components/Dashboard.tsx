@@ -800,7 +800,39 @@ export function Dashboard() {
                   </button>
                 </div>
               ))}
+              {dict.length === 0 && (
+                <div className="setting-row">
+                  <div className="setting-info">
+                    <p style={{ color: "var(--muted)", margin: 0 }}>
+                      No custom rules yet. Add a spoken → written pair above (e.g. "trust" → "Rust").
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
+
+            {analytics && analytics.top_words.length > 0 && (
+              <>
+                <div className="group-label">Frequently Dictated Words (Click to Add)</div>
+                <div className="group-card">
+                  <div className="setting-row" style={{ flexWrap: "wrap", gap: 8 }}>
+                    {analytics.top_words.slice(0, 18).map((w) => (
+                      <button
+                        key={w.word}
+                        className="btn"
+                        style={{ padding: "6px 12px", fontSize: 12 }}
+                        onClick={() => {
+                          setSpoken(w.word);
+                          setWritten(w.word);
+                        }}
+                      >
+                        {w.word} ({w.count})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
 
             <div className="group-label">Voice Snippets</div>
             <div className="group-card">

@@ -445,9 +445,14 @@ def save_config(body: GroqKeysIn):
 @app.post("/learn")
 def learn_corrections(body: LearnCorrectionIn):
     pairs = extract_word_corrections(body.pasted_text, body.edited_text)
+    promoted: list[dict[str, str]] = []
+    candidates: list[dict[str, str]] = []
     for spoken, written in pairs:
-        storage.upsert_dictionary(spoken, written)
-    return {"learned": [{"spoken": s, "written": w} for s, w in pairs]}
+        if storage.record_candidate(spoken, written, threshold=2):
+            promoted.append({"spoken": spoken, "written": written})
+        else:
+            candidates.append({"spoken": spoken, "written": written})
+    return {"learned": promoted, "candidates": candidates}
 
 
 if __name__ == "__main__":

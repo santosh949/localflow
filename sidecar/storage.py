@@ -60,6 +60,14 @@ class LocalFlowStorage:
                     trigger_phrase TEXT NOT NULL UNIQUE,
                     expansion_text TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS correction_candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    spoken_form TEXT NOT NULL,
+                    written_form TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(spoken_form, written_form)
+                );
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(history)").fetchall()}
@@ -115,6 +123,41 @@ class LocalFlowStorage:
                 """,
                 (spoken_form.strip(), written_form.strip()),
             )
+
+    def record_candidate(self, spoken_form: str, written_form: str, threshold: int = 2) -> bool:
+        """Record a user correction; promote to dictionary once hit_count reaches threshold."""
+        s, w = spoken_form.strip(), written_form.strip()
+        if not s or not w or s.lower() == w.lower():
+            return False
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO correction_candidates (spoken_form, written_form, hit_count, last_seen)
+                VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+                ON CONFLICT(spoken_form, written_form) DO UPDATE SET
+                    hit_count = hit_count + 1,
+                    last_seen = CURRENT_TIMESTAMP
+                """,
+                (s, w),
+            )
+            row = conn.execute(
+                "SELECT hit_count FROM correction_candidates WHERE spoken_form = ? AND written_form = ?",
+                (s, w),
+            ).fetchone()
+            if row and int(row["hit_count"]) >= threshold:
+                conn.execute(
+                    """
+                    INSERT INTO dictionary (spoken_form, written_form) VALUES (?, ?)
+                    ON CONFLICT(spoken_form) DO UPDATE SET written_form = excluded.written_form
+                    """,
+                    (s, w),
+                )
+                conn.execute(
+                    "DELETE FROM correction_candidates WHERE spoken_form = ? AND written_form = ?",
+                    (s, w),
+                )
+                return True
+        return False
 
     def list_dictionary(self) -> list[dict]:
         with self._connect() as conn:

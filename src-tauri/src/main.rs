@@ -469,6 +469,9 @@ fn main() {
                                                     emit_pill(&app_handle, "error", "Paste Blocked");
                                                     continue;
                                                 }
+                                                paste::spawn_post_paste_learn(
+                                                    out.formatted_text.clone(),
+                                                );
                                                 let msg = format!("Done ({}ms)", out.latency_ms);
                                                 emit_pill_with_text(
                                                     &app_handle,

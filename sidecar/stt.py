@@ -86,6 +86,10 @@ class ParakeetSttEngine:
         """Transcribe 16 kHz mono float32 PCM into raw English text."""
         if pcm.size == 0:
             return ""
+        # Skip STT if audio has virtually no speech energy (prevents "Thank you." hallucinations on silence)
+        rms = float(np.sqrt(np.mean(np.square(pcm.astype(np.float32, copy=False)))))
+        if rms < 0.006:
+            return ""
         if self._model is None:
             self.load()
         assert self._model is not None
@@ -94,14 +98,24 @@ class ParakeetSttEngine:
         segments, _ = self._model.transcribe(
             pcm.astype(np.float32, copy=False),
             language="en",
-            beam_size=1,
+            beam_size=3,
             best_of=1,
             vad_filter=False,
             condition_on_previous_text=False,
             repetition_penalty=1.15,
             no_repeat_ngram_size=3,
-            no_speech_threshold=0.6,
+            no_speech_threshold=0.5,
             without_timestamps=True,
             initial_prompt=initial_prompt,
         )
-        return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        kept = []
+        for seg in segments:
+            text = seg.text.strip()
+            if not text:
+                continue
+            if getattr(seg, "no_speech_prob", 0.0) > 0.5:
+                continue
+            if text.lower().strip(".!? ") in {"thank you", "thanks for watching", "thank you for watching", "bye"} and rms < 0.015:
+                continue
+            kept.append(text)
+        return " ".join(kept).strip()
