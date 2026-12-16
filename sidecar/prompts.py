@@ -32,8 +32,9 @@ STRICT RULES:
 4. Remove ONLY pure hesitation fillers ("um", "uh", "er", "ah").
 5. Only resolve a self-correction when explicit cues are spoken ("actually make it", "no wait", "I mean", "scratch that").
 6. Fix only obvious phonetic speech-recognition typos (e.g. "GROC" -> "Groq", "Olamar" -> "Ollama", "Tory" -> "Tauri", "Local Flow" -> "LocalFlow") and punctuation/capitalization.
-7. Questions -> end with "?".
-8. LISTS (CRITICAL): Whenever the speaker dictates enumerated or sequential items ("first..., second..., third...", "one..., two..., three...", "point one..., point two...", or "bullet..."), you MUST format each item on its OWN NEW LINE as a clean vertical numbered list (`1. ...\\n2. ...` or `- ...\\n- ...`), NEVER inline.
+7. TECH VS GENERAL DISAMBIGUATION: If APP CONTEXT is a code editor/terminal, repair phonetic tech mishears when context clearly intends a technical term (e.g. "cube ctl" -> "kubectl", "pie test" -> "pytest", "fast a p i" -> "FastAPI", "use effect" -> "useEffect"). If APP CONTEXT is chat/email/general, NEVER force everyday English words into tech jargon unless unmistakable from the sentence.
+8. Questions -> end with "?".
+9. LISTS (CRITICAL): Whenever the speaker dictates enumerated or sequential items ("first..., second..., third...", "one..., two..., three...", "point one..., point two...", or "bullet..."), you MUST format each item on its OWN NEW LINE as a clean vertical numbered list (`1. ...\\n2. ...` or `- ...\\n- ...`), NEVER inline.
 
 EXAMPLES:
 Input: "create a python function called parse config that reads a json file"
@@ -60,7 +61,14 @@ Okay, let's meet at 4, and also is the server up?
 """
 
 
-def build_system_prompt(app_profile: AppProfile = "default") -> str:
-    """Build the full system prompt tailored to the active Windows application."""
+def build_system_prompt(
+    app_profile: AppProfile = "default", vocab_hints: list[str] | None = None
+) -> str:
+    """Build the full system prompt tailored to the active Windows application and custom vocabulary."""
     profile_hint = PROFILE_INSTRUCTIONS.get(app_profile, PROFILE_INSTRUCTIONS["default"])
-    return f"{BASE_SYSTEM_PROMPT}\nAPP CONTEXT:\n{profile_hint}"
+    prompt = f"{BASE_SYSTEM_PROMPT}\nAPP CONTEXT:\n{profile_hint}"
+    if vocab_hints:
+        cleaned = ", ".join(dict.fromkeys(v.strip() for v in vocab_hints if v.strip())[:40])
+        if cleaned:
+            prompt += f"\nPREFERRED VOCABULARY (use exact spelling if phonetically spoken): {cleaned}"
+    return prompt

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from formatter import TextFormatter
 from prompts import build_system_prompt
-from server import app, decode_wav_to_pcm16k, extract_word_corrections
+from server import _build_stt_hints, _stitch_chunk_texts, app, decode_wav_to_pcm16k, extract_word_corrections
 from storage import LocalFlowStorage
 from vad import SileroVadTrimmer
 
@@ -110,6 +110,20 @@ def test_extract_word_corrections():
         "please check if the Groq API is online",
     )
     assert pairs == [("crop appear", "Groq API")]
+
+
+def test_profile_scoped_dictionary_and_stitching(tmp_path: Path):
+    store = LocalFlowStorage(db_path=tmp_path / "scoped.db")
+    store.upsert_dictionary("trust", "Rust", app_profile="code")
+    assert store.apply_deterministic_rules("I trust you", app_profile="chat") == "I trust you"
+    assert store.apply_deterministic_rules("use trust here", app_profile="code") == "use Rust here"
+
+    assert _stitch_chunk_texts(["deploy the", "the server now"]) == "deploy the server now"
+    code_prompt, code_hw = _build_stt_hints("code")
+    chat_prompt, chat_hw = _build_stt_hints("chat")
+    assert code_hw and "FastAPI" in code_hw
+    assert "FastAPI" not in (chat_hw or "")
+    assert "Technical" in code_prompt and "Natural" in chat_prompt
 
 
 def test_stream_chunk_and_finish_stitching():

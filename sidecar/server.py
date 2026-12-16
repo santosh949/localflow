@@ -70,6 +70,7 @@ app.add_middleware(
 class DictionaryEntryIn(BaseModel):
     spoken_form: str
     written_form: str
+    app_profile: str = "all"
 
 
 class SnippetEntryIn(BaseModel):
@@ -134,6 +135,51 @@ def health():
     }
 
 
+_CODE_HOTWORDS = [
+    "FastAPI", "PostgreSQL", "Kubernetes", "TypeScript", "React", "Tauri", "Rust",
+    "Python", "Docker", "GitHub", "Groq API", "Ollama", "CUDA", "pytest", "useEffect", "LocalFlow",
+]
+
+
+def _build_stt_hints(app_profile: AppProfile = "default") -> tuple[str, str | None]:
+    """Build profile-scoped (initial_prompt, hotwords) without biasing general chat into tech jargon."""
+    dict_terms = [
+        d["written_form"]
+        for d in storage.list_dictionary()
+        if d.get("app_profile", "all") in ("all", app_profile)
+    ]
+    if app_profile == "code":
+        terms = list(dict.fromkeys(_CODE_HOTWORDS + dict_terms))[:60]
+        prompt = "Technical software engineering dictation: " + ", ".join(terms[:30]) + "."
+        hotwords = ", ".join(terms) if terms else None
+        return prompt, hotwords
+    terms = list(dict.fromkeys(["LocalFlow"] + dict_terms))[:40]
+    prompt = "Natural everyday dictation: " + ", ".join(terms[:20]) + "."
+    hotwords = ", ".join(dict_terms[:30]) if dict_terms else None
+    return prompt, hotwords
+
+
+def _stitch_chunk_texts(parts: list[str]) -> str:
+    """Join streaming chunk transcripts while removing 1-2 word overlap duplicates at chunk seams."""
+    out_words: list[str] = []
+    for part in parts:
+        words = part.strip().split()
+        if not words:
+            continue
+        if out_words:
+            max_k = min(2, len(out_words), len(words))
+            overlap = 0
+            for k in range(max_k, 0, -1):
+                tail = [w.lower().strip(".,!?") for w in out_words[-k:]]
+                head = [w.lower().strip(".,!?") for w in words[:k]]
+                if tail == head:
+                    overlap = k
+                    break
+            words = words[overlap:]
+        out_words.extend(words)
+    return " ".join(out_words).strip()
+
+
 @app.post("/transcribe")
 async def transcribe_audio(
     audio: UploadFile = File(...),
@@ -157,10 +203,8 @@ async def transcribe_audio(
     audio_ms = int((len(trimmed) / 16000.0) * 1000)
 
     try:
-        dict_terms = [d["written_form"] for d in storage.list_dictionary()[:25]]
-        base_terms = ["Groq API", "LocalFlow", "Tauri", "Rust", "Python", "FastAPI", "Ollama", "CUDA"]
-        prompt_hint = ", ".join(dict.fromkeys(base_terms + dict_terms))
-        raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint)
+        prompt_hint, hotwords = _build_stt_hints(app_profile)
+        raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint, hotwords=hotwords)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -188,18 +232,18 @@ async def transcribe_audio(
     }
 
 
-def _transcribe_wav_bytes(wav_bytes: bytes, prev_context: str = "") -> tuple[str, int]:
+def _transcribe_wav_bytes(
+    wav_bytes: bytes, prev_context: str = "", app_profile: AppProfile = "default"
+) -> tuple[str, int]:
     pcm = decode_wav_to_pcm16k(wav_bytes)
     trimmed = vad.trim(pcm)
     if trimmed.size == 0:
         return "", 0
     audio_ms = int((len(trimmed) / 16000.0) * 1000)
-    dict_terms = [d["written_form"] for d in storage.list_dictionary()[:25]]
-    base_terms = ["Groq API", "LocalFlow", "Tauri", "Rust", "Python", "FastAPI", "Ollama", "CUDA"]
-    prompt_hint = ", ".join(dict.fromkeys(base_terms + dict_terms))
+    prompt_hint, hotwords = _build_stt_hints(app_profile)
     if prev_context.strip():
-        prompt_hint = f"{prompt_hint}. {prev_context.strip()[-250:]}"
-    return stt.transcribe(trimmed, initial_prompt=prompt_hint), audio_ms
+        prompt_hint = f"{prompt_hint} {prev_context.strip()[-250:]}"
+    return stt.transcribe(trimmed, initial_prompt=prompt_hint, hotwords=hotwords), audio_ms
 
 
 @app.post("/stream/start")
@@ -212,13 +256,14 @@ async def stream_start():
 async def stream_chunk(
     session_id: str = Form(...),
     chunk_index: int = Form(...),
+    app_profile: AppProfile = Form("default"),
     audio: UploadFile = File(...),
 ):
     wav_bytes = await audio.read()
     sess = _STREAM_SESSIONS.setdefault(session_id, {})
     prev_context = " ".join(sess[k] for k in sorted(sess.keys()) if k < chunk_index and sess[k])
     try:
-        text, _ = _transcribe_wav_bytes(wav_bytes, prev_context=prev_context)
+        text, _ = _transcribe_wav_bytes(wav_bytes, prev_context=prev_context, app_profile=app_profile)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if text:
@@ -246,13 +291,15 @@ async def stream_finish(
         wav_bytes = await audio.read()
         if len(wav_bytes) > 44:
             try:
-                tail_text, tail_ms = _transcribe_wav_bytes(wav_bytes, prev_context=prev_context)
+                tail_text, tail_ms = _transcribe_wav_bytes(
+                    wav_bytes, prev_context=prev_context, app_profile=app_profile
+                )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if tail_text:
         ordered.append(tail_text)
-    raw_text = " ".join(ordered).strip()
+    raw_text = _stitch_chunk_texts(ordered)
 
     if not raw_text:
         return {"raw_text": "", "formatted_text": "", "latency_ms": 0, "formatter_used": "silence"}
@@ -394,7 +441,7 @@ def get_dictionary():
 
 @app.post("/dictionary")
 def add_dictionary(entry: DictionaryEntryIn):
-    storage.upsert_dictionary(entry.spoken_form, entry.written_form)
+    storage.upsert_dictionary(entry.spoken_form, entry.written_form, app_profile=entry.app_profile)
     return {"ok": True}
 
 

@@ -53,7 +53,8 @@ class LocalFlowStorage:
                 CREATE TABLE IF NOT EXISTS dictionary (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     spoken_form TEXT NOT NULL UNIQUE,
-                    written_form TEXT NOT NULL
+                    written_form TEXT NOT NULL,
+                    app_profile TEXT NOT NULL DEFAULT 'all'
                 );
                 CREATE TABLE IF NOT EXISTS snippets (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +65,7 @@ class LocalFlowStorage:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     spoken_form TEXT NOT NULL,
                     written_form TEXT NOT NULL,
+                    app_profile TEXT NOT NULL DEFAULT 'all',
                     hit_count INTEGER NOT NULL DEFAULT 1,
                     last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE(spoken_form, written_form)
@@ -73,6 +75,12 @@ class LocalFlowStorage:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(history)").fetchall()}
             if "audio_ms" not in cols:
                 conn.execute("ALTER TABLE history ADD COLUMN audio_ms INTEGER NOT NULL DEFAULT 0")
+            dict_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dictionary)").fetchall()}
+            if "app_profile" not in dict_cols:
+                conn.execute("ALTER TABLE dictionary ADD COLUMN app_profile TEXT NOT NULL DEFAULT 'all'")
+            cand_cols = {r["name"] for r in conn.execute("PRAGMA table_info(correction_candidates)").fetchall()}
+            if "app_profile" not in cand_cols:
+                conn.execute("ALTER TABLE correction_candidates ADD COLUMN app_profile TEXT NOT NULL DEFAULT 'all'")
 
     def add_history(
         self,
@@ -114,43 +122,58 @@ class LocalFlowStorage:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def upsert_dictionary(self, spoken_form: str, written_form: str) -> None:
+    def upsert_dictionary(self, spoken_form: str, written_form: str, app_profile: str = "all") -> None:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO dictionary (spoken_form, written_form) VALUES (?, ?)
-                ON CONFLICT(spoken_form) DO UPDATE SET written_form = excluded.written_form
+                INSERT INTO dictionary (spoken_form, written_form, app_profile) VALUES (?, ?, ?)
+                ON CONFLICT(spoken_form) DO UPDATE SET
+                    written_form = excluded.written_form,
+                    app_profile = excluded.app_profile
                 """,
-                (spoken_form.strip(), written_form.strip()),
+                (spoken_form.strip(), written_form.strip(), app_profile.strip() or "all"),
             )
 
-    def record_candidate(self, spoken_form: str, written_form: str, threshold: int = 2) -> bool:
+    def record_candidate(
+        self,
+        spoken_form: str,
+        written_form: str,
+        threshold: int = 3,
+        app_profile: str = "all",
+    ) -> bool:
         """Record a user correction; promote to dictionary once hit_count reaches threshold."""
         s, w = spoken_form.strip(), written_form.strip()
-        if not s or not w or s.lower() == w.lower():
+        prof = app_profile.strip() or "all"
+        if not s or not w or s == w:
             return False
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO correction_candidates (spoken_form, written_form, hit_count, last_seen)
-                VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+                INSERT INTO correction_candidates (spoken_form, written_form, app_profile, hit_count, last_seen)
+                VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
                 ON CONFLICT(spoken_form, written_form) DO UPDATE SET
                     hit_count = hit_count + 1,
+                    app_profile = CASE
+                        WHEN correction_candidates.app_profile != excluded.app_profile THEN 'all'
+                        ELSE correction_candidates.app_profile
+                    END,
                     last_seen = CURRENT_TIMESTAMP
                 """,
-                (s, w),
+                (s, w, prof),
             )
             row = conn.execute(
-                "SELECT hit_count FROM correction_candidates WHERE spoken_form = ? AND written_form = ?",
+                "SELECT hit_count, app_profile FROM correction_candidates WHERE spoken_form = ? AND written_form = ?",
                 (s, w),
             ).fetchone()
             if row and int(row["hit_count"]) >= threshold:
                 conn.execute(
                     """
-                    INSERT INTO dictionary (spoken_form, written_form) VALUES (?, ?)
-                    ON CONFLICT(spoken_form) DO UPDATE SET written_form = excluded.written_form
+                    INSERT INTO dictionary (spoken_form, written_form, app_profile) VALUES (?, ?, ?)
+                    ON CONFLICT(spoken_form) DO UPDATE SET
+                        written_form = excluded.written_form,
+                        app_profile = excluded.app_profile
                     """,
-                    (s, w),
+                    (s, w, row["app_profile"]),
                 )
                 conn.execute(
                     "DELETE FROM correction_candidates WHERE spoken_form = ? AND written_form = ?",
@@ -187,8 +210,8 @@ class LocalFlowStorage:
         with self._connect() as conn:
             conn.execute("DELETE FROM snippets WHERE id = ?", (entry_id,))
 
-    def apply_deterministic_rules(self, text: str) -> str:
-        """Apply exact snippet expansions (if full/trigger match) and dictionary replacements."""
+    def apply_deterministic_rules(self, text: str, app_profile: str = "default") -> str:
+        """Apply exact snippet expansions (if full/trigger match) and profile-scoped dictionary replacements."""
         cleaned = text.strip()
         if not cleaned:
             return ""
@@ -200,6 +223,9 @@ class LocalFlowStorage:
                 return s["expansion_text"]
 
         for entry in self.list_dictionary():
+            entry_prof = entry.get("app_profile", "all")
+            if entry_prof != "all" and entry_prof != app_profile:
+                continue
             spoken = re.escape(entry["spoken_form"])
             cleaned = re.sub(rf"\b{spoken}\b", entry["written_form"], cleaned, flags=re.IGNORECASE)
 

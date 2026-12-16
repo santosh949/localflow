@@ -122,7 +122,7 @@ class TextFormatter:
         prefer_local: bool = False,
     ) -> tuple[str, str]:
         """Return (formatted_text, formatter_used)."""
-        pre = self.storage.apply_deterministic_rules(raw_text)
+        pre = self.storage.apply_deterministic_rules(raw_text, app_profile=app_profile)
         if not pre:
             return "", "empty"
         if raw_mode:
@@ -130,7 +130,12 @@ class TextFormatter:
         if _is_already_clean(pre, app_profile):
             return pre, "fast_clean"
 
-        system_prompt = build_system_prompt(app_profile)
+        vocab_hints = [
+            d["written_form"]
+            for d in self.storage.list_dictionary()
+            if d.get("app_profile", "all") in ("all", app_profile)
+        ]
+        system_prompt = build_system_prompt(app_profile, vocab_hints=vocab_hints)
 
         if not prefer_local:
             for idx, key in enumerate((self.groq_api_key, self.groq_api_key_2), start=1):
