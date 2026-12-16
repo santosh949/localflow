@@ -488,7 +488,7 @@ fn main() {
                                     os_features::play_chime(false);
                                 }
                                 emit_pill(&app_handle, "processing", "Formatting...");
-                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                std::thread::sleep(std::time::Duration::from_millis(20));
                                 let (tail_wav, total_audio_ms) = sess.rec.stop_to_wav16k();
                                 let ctx = detect_foreground_context();
 
@@ -532,9 +532,14 @@ fn main() {
                                                     Some(&out.formatted_text),
                                                     false,
                                                 );
-                                                std::thread::sleep(
-                                                    std::time::Duration::from_millis(650),
-                                                );
+                                                let ah_hide = app_handle.clone();
+                                                rt.spawn(async move {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(650),
+                                                    )
+                                                    .await;
+                                                    emit_pill(&ah_hide, "idle", "Ready");
+                                                });
                                             } else {
                                                 emit_pill_with_text(
                                                     &app_handle,
@@ -543,12 +548,18 @@ fn main() {
                                                     Some(&out.formatted_text),
                                                     true,
                                                 );
-                                                std::thread::sleep(
-                                                    std::time::Duration::from_millis(5500),
-                                                );
+                                                let ah_hide = app_handle.clone();
+                                                rt.spawn(async move {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(5500),
+                                                    )
+                                                    .await;
+                                                    emit_pill(&ah_hide, "idle", "Ready");
+                                                });
                                             }
+                                        } else {
+                                            emit_pill(&app_handle, "idle", "Ready");
                                         }
-                                        emit_pill(&app_handle, "idle", "Ready");
                                     }
                                     Err(e) => {
                                         eprintln!("Sidecar error: {e}");

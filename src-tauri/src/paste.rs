@@ -99,10 +99,14 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
         write_clipboard_text(text)?;
 
         send_ctrl_v();
-        thread::sleep(Duration::from_millis(110));
 
         if let Some(prev) = previous {
-            let _ = write_clipboard_text(&prev);
+            std::thread::spawn(move || {
+                thread::sleep(Duration::from_millis(110));
+                unsafe {
+                    let _ = write_clipboard_text(&prev);
+                }
+            });
         }
     }
 

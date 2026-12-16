@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 const SIDECAR = "http://127.0.0.1:8765";
-const APP_VERSION = "2.0.1";
+const APP_VERSION = "2.0.2";
 // Set your GitHub repo slug ("username/localflow") to enable automatic update notifications
 const GITHUB_REPO = "santosh949/localflow";
 
@@ -1195,7 +1195,7 @@ export function Dashboard() {
                   <h4>Native Shell</h4>
                   <p>Tauri v2 (Rust) • WH_KEYBOARD_LL • WASAPI • Win32 SendInput</p>
                 </div>
-                <span className="chip">v2.0.1</span>
+                <span className="chip">v2.0.2</span>
               </div>
             </div>
           </div>

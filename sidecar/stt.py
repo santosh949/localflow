@@ -122,7 +122,7 @@ class ParakeetSttEngine:
         segments, _ = self._model.transcribe(
             pcm.astype(np.float32, copy=False),
             language="en",
-            beam_size=4,
+            beam_size=2,
             best_of=1,
             vad_filter=False,
             condition_on_previous_text=False,

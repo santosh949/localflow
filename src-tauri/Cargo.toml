@@ -1,6 +1,6 @@
 [package]
 name = "localflow"
-version = "2.0.1"
+version = "2.0.2"
 description = "Local-first Windows voice dictation and AI formatting app"
 authors = ["Santhosh"]
 edition = "2021"

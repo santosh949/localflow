@@ -93,8 +93,8 @@ class TextFormatter:
         self.groq_model = groq_model
         self.ollama_model = ollama_model
         self.ollama_url = ollama_url
-        self._groq_client = httpx.AsyncClient(timeout=httpx.Timeout(2.2, connect=0.8))
-        self._ollama_client = httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=0.15))
+        self._groq_client = httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=0.5))
+        self._ollama_client = httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=0.12))
 
     def _config_path(self) -> Path:
         return self.storage.db_path.parent / "config.json"
@@ -140,8 +140,6 @@ class TextFormatter:
             return "", "empty"
         if raw_mode:
             return pre, "raw"
-        if _is_already_clean(pre, app_profile):
-            return pre, "fast_clean"
 
         vocab_hints = [
             d["written_form"]
@@ -163,9 +161,10 @@ class TextFormatter:
                     pass
 
         try:
-            formatted = await self._call_ollama(system_prompt, pre)
-            if formatted:
-                return _guard_no_over_deletion(pre, formatted), f"ollama:{self.ollama_model}"
+            with socket.create_connection(("127.0.0.1", 11434), timeout=0.1):
+                formatted = await self._call_ollama(system_prompt, pre)
+                if formatted:
+                    return _guard_no_over_deletion(pre, formatted), f"ollama:{self.ollama_model}"
         except Exception:
             pass
 
@@ -180,7 +179,8 @@ class TextFormatter:
         payload = {
             "model": self.groq_model,
             "temperature": 0.0,
-            "max_tokens": 1024,
+            "max_tokens": 350,
+            "reasoning_effort": "none",
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": text},
