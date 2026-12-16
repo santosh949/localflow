@@ -62,10 +62,11 @@ def test_vad_trims_silence_and_keeps_speech():
 
 
 def test_prompts_contain_tone_question_and_list_rules():
-    code_prompt = build_system_prompt("code")
+    code_prompt = build_system_prompt("code", vocab_hints=["FastAPI", "FastAPI", "kubectl"])
     assert "code editor or terminal" in code_prompt.lower()
     assert "question" in code_prompt.lower()
     assert "numbered list" in code_prompt.lower()
+    assert "FastAPI, kubectl" in code_prompt
 
 
 def test_formatter_groq_and_ollama_fallback(tmp_path: Path):

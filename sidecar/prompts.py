@@ -68,7 +68,7 @@ def build_system_prompt(
     profile_hint = PROFILE_INSTRUCTIONS.get(app_profile, PROFILE_INSTRUCTIONS["default"])
     prompt = f"{BASE_SYSTEM_PROMPT}\nAPP CONTEXT:\n{profile_hint}"
     if vocab_hints:
-        cleaned = ", ".join(dict.fromkeys(v.strip() for v in vocab_hints if v.strip())[:40])
+        cleaned = ", ".join(list(dict.fromkeys(v.strip() for v in vocab_hints if v.strip()))[:40])
         if cleaned:
             prompt += f"\nPREFERRED VOCABULARY (use exact spelling if phonetically spoken): {cleaned}"
     return prompt
