@@ -423,6 +423,16 @@ fn main() {
                                 }
                             }
                         }
+                        HotkeyEvent::CancelListening => {
+                            if let Some(sess) = active.take() {
+                                sess.stop_flag.store(true, Ordering::Relaxed);
+                                if matches!(sess.was_muted, Some(false)) {
+                                    let _ = os_features::set_system_mute(false);
+                                }
+                                drop(sess.rec);
+                                emit_pill(&app_handle, "idle", "Ready");
+                            }
+                        }
                         HotkeyEvent::StopListening => {
                             if let Some(sess) = active.take() {
                                 sess.stop_flag.store(true, Ordering::Relaxed);

@@ -37,6 +37,15 @@ interface DictItem {
   id: number;
   spoken_form: string;
   written_form: string;
+  app_profile?: string;
+}
+
+interface CandidateItem {
+  id: number;
+  spoken_form: string;
+  written_form: string;
+  app_profile: string;
+  hit_count: number;
 }
 
 interface SnippetItem {
@@ -146,8 +155,12 @@ export function Dashboard() {
   const [showRaw, setShowRaw] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [dict, setDict] = useState<DictItem[]>([]);
+  const [candidates, setCandidates] = useState<CandidateItem[]>([]);
   const [spoken, setSpoken] = useState("");
   const [written, setWritten] = useState("");
+  const [dictProfile, setDictProfile] = useState<"all" | AppProfile>("all");
+  const [editingHistoryId, setEditingHistoryId] = useState<number | null>(null);
+  const [editingHistoryText, setEditingHistoryText] = useState("");
   const [snippets, setSnippets] = useState<SnippetItem[]>([]);
   const [trigger, setTrigger] = useState("");
   const [expansion, setExpansion] = useState("");
@@ -182,9 +195,10 @@ export function Dashboard() {
 
   const loadData = async () => {
     try {
-      const [h, d, s, hl, an, cfg] = await Promise.all([
+      const [h, d, c, s, hl, an, cfg] = await Promise.all([
         fetch(`${SIDECAR}/history?limit=60&q=${encodeURIComponent(query)}`).then((r) => r.json()),
         fetch(`${SIDECAR}/dictionary`).then((r) => r.json()),
+        fetch(`${SIDECAR}/learning/candidates`).then((r) => r.json()),
         fetch(`${SIDECAR}/snippets`).then((r) => r.json()),
         fetch(`${SIDECAR}/health`).then((r) => r.json()),
         fetch(`${SIDECAR}/analytics`).then((r) => r.json()),
@@ -192,6 +206,7 @@ export function Dashboard() {
       ]);
       setHistory(h.items || []);
       setDict(d.items || []);
+      setCandidates(c.items || []);
       setSnippets(s.items || []);
       setHealth(hl);
       setAnalytics(an);
@@ -216,7 +231,6 @@ export function Dashboard() {
   }, []);
 
   useEffect(() => {
-    loadData();
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke("update_settings", {
       rawMode,
@@ -225,6 +239,10 @@ export function Dashboard() {
       audioChime,
     }).catch(() => {});
     invoke("set_hotkey", { vk: hotkeyVk }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadData();
     const timer = setInterval(loadData, 4000);
     return () => clearInterval(timer);
   }, [query]);
@@ -264,12 +282,28 @@ export function Dashboard() {
     await fetch(`${SIDECAR}/dictionary`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ spoken_form: spoken, written_form: written }),
+      body: JSON.stringify({ spoken_form: spoken, written_form: written, app_profile: dictProfile }),
     });
     setSpoken("");
     setWritten("");
     loadData();
   };
+
+  const saveHistoryCorrection = async (id: number) => {
+    if (!editingHistoryText.trim()) return;
+    await fetch(`${SIDECAR}/history/${id}/correct`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ edited_text: editingHistoryText }),
+    });
+    setEditingHistoryId(null);
+    setEditingHistoryText("");
+    loadData();
+  };
+
+  const hotkeyLabel = hotkeyVk === 163 ? "Right Ctrl" : hotkeyVk === 120 ? "F9" : "Right Alt";
+  const sttLabel = health?.stt_provider ? String(health.stt_provider) : "Offline";
+  const isCuda = sttLabel.includes("cuda");
 
   const addSnippet = async () => {
     if (!trigger.trim() || !expansion.trim()) return;
@@ -426,9 +460,9 @@ export function Dashboard() {
             <div className="page-header">
               <div>
                 <h1 className="page-title">Voice Studio</h1>
-                <p className="page-sub">Hold Right Alt anywhere to dictate • Double-tap for hands-free</p>
+                <p className="page-sub">Hold {hotkeyLabel} anywhere to dictate • Double-tap for hands-free</p>
               </div>
-              <span className="kbd">Right Alt</span>
+              <span className="kbd">{hotkeyLabel}</span>
             </div>
 
             <div className="bento-grid">
@@ -460,10 +494,10 @@ export function Dashboard() {
               <div className="bento-card">
                 <span className="bento-label">Active Pipeline</span>
                 <div className="bento-val" style={{ fontSize: 16 }}>
-                  {health ? "RTX 2050 CUDA" : "Offline"}
+                  {health ? (isCuda ? "RTX CUDA Active" : "CPU Fallback") : "Offline"}
                 </div>
                 <span className="bento-sub">
-                  distil-large-v3 • {health?.groq_configured ? "Groq + Ollama" : "Ollama"}
+                  {sttLabel} • {health?.groq_configured ? "Groq + Ollama" : "Ollama"}
                 </span>
               </div>
             </div>
@@ -725,15 +759,45 @@ export function Dashboard() {
                       <span className="chip fast">{item.latency_ms} ms</span>
                       <span>{formatRelative(item.created_at)}</span>
                     </div>
-                    <button
-                      className="icon-btn"
-                      aria-label="Copy formatted text"
-                      onClick={() => copyText(item.id, item.formatted_text)}
-                    >
-                      {copiedId === item.id ? <CheckIcon /> : <CopyIcon />}
-                    </button>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        className="btn"
+                        style={{ padding: "4px 10px", fontSize: 12 }}
+                        onClick={() => {
+                          if (editingHistoryId === item.id) {
+                            setEditingHistoryId(null);
+                          } else {
+                            setEditingHistoryId(item.id);
+                            setEditingHistoryText(item.formatted_text);
+                          }
+                        }}
+                      >
+                        {editingHistoryId === item.id ? "Cancel" : "Fix & Teach"}
+                      </button>
+                      <button
+                        className="icon-btn"
+                        aria-label="Copy formatted text"
+                        onClick={() => copyText(item.id, item.formatted_text)}
+                      >
+                        {copiedId === item.id ? <CheckIcon /> : <CopyIcon />}
+                      </button>
+                    </div>
                   </div>
-                  <div className="history-text">{item.formatted_text}</div>
+                  {editingHistoryId === item.id ? (
+                    <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                      <input
+                        className="input"
+                        style={{ flex: 1 }}
+                        value={editingHistoryText}
+                        onChange={(e) => setEditingHistoryText(e.target.value)}
+                      />
+                      <button className="btn btn-primary" onClick={() => saveHistoryCorrection(item.id)}>
+                        Save & Teach
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="history-text">{item.formatted_text}</div>
+                  )}
                   {showRaw && <div className="history-raw">Raw: {item.raw_text}</div>}
                 </div>
               ))}
@@ -741,7 +805,7 @@ export function Dashboard() {
                 <div className="setting-row">
                   <div className="setting-info">
                     <h4>No matching dictations</h4>
-                    <p>Hold Right Alt anywhere, speak, and release to paste at your cursor.</p>
+                    <p>Hold {hotkeyLabel} anywhere, speak, and release to paste at your cursor.</p>
                   </div>
                 </div>
               )}
@@ -776,6 +840,18 @@ export function Dashboard() {
                     value={written}
                     onChange={(e) => setWritten(e.target.value)}
                   />
+                  <select
+                    className="input"
+                    style={{ width: 110 }}
+                    value={dictProfile}
+                    onChange={(e) => setDictProfile(e.target.value as "all" | AppProfile)}
+                    aria-label="Dictionary app profile"
+                  >
+                    <option value="all">All Apps</option>
+                    <option value="code">Code</option>
+                    <option value="chat">Chat</option>
+                    <option value="email">Email</option>
+                  </select>
                   <button className="btn btn-primary" onClick={addDict}>
                     Add
                   </button>
@@ -786,6 +862,9 @@ export function Dashboard() {
                   <div className="setting-info">
                     <h4>
                       {d.spoken_form} → <span style={{ color: "var(--accent-ink)" }}>{d.written_form}</span>
+                      {d.app_profile && d.app_profile !== "all" && (
+                        <span className="chip" style={{ marginLeft: 8 }}>{d.app_profile}</span>
+                      )}
                     </h4>
                   </div>
                   <button
@@ -810,6 +889,46 @@ export function Dashboard() {
                 </div>
               )}
             </div>
+
+            {candidates.length > 0 && (
+              <>
+                <div className="group-label">Auto-Learning in Progress (Promotes at 3 Edits)</div>
+                <div className="group-card">
+                  {candidates.map((c) => (
+                    <div key={c.id} className="setting-row">
+                      <div className="setting-info">
+                        <h4>
+                          {c.spoken_form} → <span style={{ color: "var(--accent-ink)" }}>{c.written_form}</span>
+                        </h4>
+                        <p>{c.hit_count}/3 edits • {c.app_profile}</p>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="btn btn-primary"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          onClick={async () => {
+                            await fetch(`${SIDECAR}/learning/candidates/${c.id}/promote`, { method: "POST" });
+                            loadData();
+                          }}
+                        >
+                          Promote
+                        </button>
+                        <button
+                          className="icon-btn"
+                          aria-label={`Dismiss ${c.spoken_form}`}
+                          onClick={async () => {
+                            await fetch(`${SIDECAR}/learning/candidates/${c.id}`, { method: "DELETE" });
+                            loadData();
+                          }}
+                        >
+                          <TrashIcon />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
 
             {analytics && analytics.top_words.length > 0 && (
               <>

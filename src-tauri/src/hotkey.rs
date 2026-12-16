@@ -12,6 +12,7 @@ pub fn set_active_hotkey_vk(vk: u32) {
 pub enum HotkeyEvent {
     StartListening,
     StopListening,
+    CancelListening,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,17 @@ impl HotkeyStateMachine {
             TriggerState::ToggleActive | TriggerState::Idle => None,
         }
     }
+
+    pub fn on_escape(&mut self) -> Option<HotkeyEvent> {
+        match self.state {
+            TriggerState::PttHeld | TriggerState::ToggleActive => {
+                self.state = TriggerState::Idle;
+                self.last_release_ms = 0;
+                Some(HotkeyEvent::CancelListening)
+            }
+            TriggerState::Idle => None,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -106,8 +118,16 @@ pub fn spawn_hotkey_listener(tx: Sender<HotkeyEvent>) {
     ) -> LRESULT {
         if code >= 0 {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if kb.vkCode == ACTIVE_HOTKEY_VK.load(Ordering::Relaxed) {
-                let msg = wparam.0 as u32;
+            let msg = wparam.0 as u32;
+            if kb.vkCode == 0x1B && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                if let Some(lock) = HOOK_CTX.get() {
+                    if let Ok(mut ctx) = lock.lock() {
+                        if let Some(event) = ctx.sm.on_escape() {
+                            let _ = ctx.tx.send(event);
+                        }
+                    }
+                }
+            } else if kb.vkCode == ACTIVE_HOTKEY_VK.load(Ordering::Relaxed) {
                 let now = now_millis();
                 if let Some(lock) = HOOK_CTX.get() {
                     if let Ok(mut ctx) = lock.lock() {
