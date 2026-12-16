@@ -182,6 +182,49 @@ class LocalFlowStorage:
                 return True
         return False
 
+    def list_candidates(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM correction_candidates ORDER BY hit_count DESC, last_seen DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def promote_candidate(self, candidate_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT spoken_form, written_form, app_profile FROM correction_candidates WHERE id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                """
+                INSERT INTO dictionary (spoken_form, written_form, app_profile) VALUES (?, ?, ?)
+                ON CONFLICT(spoken_form) DO UPDATE SET
+                    written_form = excluded.written_form,
+                    app_profile = excluded.app_profile
+                """,
+                (row["spoken_form"], row["written_form"], row["app_profile"]),
+            )
+            conn.execute("DELETE FROM correction_candidates WHERE id = ?", (candidate_id,))
+            return True
+
+    def dismiss_candidate(self, candidate_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM correction_candidates WHERE id = ?", (candidate_id,))
+
+    def get_history_item(self, history_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM history WHERE id = ?", (history_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update_history_text(self, history_id: int, new_text: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE history SET formatted_text = ? WHERE id = ?",
+                (new_text, history_id),
+            )
+
     def list_dictionary(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM dictionary ORDER BY spoken_form ASC").fetchall()

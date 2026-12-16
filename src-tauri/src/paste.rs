@@ -99,7 +99,7 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
         write_clipboard_text(text)?;
 
         send_ctrl_v();
-        thread::sleep(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(110));
 
         if let Some(prev) = previous {
             let _ = write_clipboard_text(&prev);
@@ -110,58 +110,96 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub fn spawn_post_paste_learn(pasted_text: String) {
+fn read_focused_fallback_wm_gettext() -> Option<String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageW,
+        GUITHREADINFO, WM_GETTEXT, WM_GETTEXTLENGTH,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let target = if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
+            gti.hwndFocus
+        } else {
+            fg
+        };
+        let len = SendMessageW(target, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
+        if len == 0 || len > 8192 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = SendMessageW(
+            target,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+        .0 as usize;
+        let s = String::from_utf16_lossy(&buf[..copied.min(buf.len())]);
+        if s.trim().is_empty() { None } else { Some(s) }
+    }
+}
+
+#[cfg(windows)]
+pub fn spawn_post_paste_learn(
+    pasted_text: String,
+    pre_paste_text: Option<String>,
+    app_profile: String,
+) {
     if pasted_text.trim().is_empty() || pasted_text.len() > 2000 {
         return;
     }
     std::thread::spawn(move || {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageW,
-            GUITHREADINFO, WM_GETTEXT, WM_GETTEXTLENGTH,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let edited = unsafe {
-            let fg = GetForegroundWindow();
-            if fg.0.is_null() {
-                return;
-            }
-            let tid = GetWindowThreadProcessId(fg, None);
-            let mut gti = GUITHREADINFO {
-                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            let target = if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
-                gti.hwndFocus
-            } else {
-                fg
-            };
-            let len = SendMessageW(target, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)).0 as usize;
-            if len == 0 || len > 8192 {
-                return;
-            }
-            let mut buf = vec![0u16; len + 1];
-            let copied = SendMessageW(
-                target,
-                WM_GETTEXT,
-                WPARAM(buf.len()),
-                LPARAM(buf.as_mut_ptr() as isize),
-            )
-            .0 as usize;
-            String::from_utf16_lossy(&buf[..copied.min(buf.len())])
-        };
-
-        if edited.trim().is_empty() || edited == pasted_text {
+        let initial_fg = unsafe { GetForegroundWindow().0 as isize };
+        if initial_fg == 0 {
             return;
         }
+        let baseline = pre_paste_text.unwrap_or_default();
+        let mut last_seen = String::new();
+
+        for wait_secs in [3u64, 4u64, 7u64] {
+            std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+            let cur_fg = unsafe { GetForegroundWindow().0 as isize };
+            if cur_fg != initial_fg {
+                break;
+            }
+            let current = crate::window_ctx::read_focused_text()
+                .or_else(read_focused_fallback_wm_gettext)
+                .unwrap_or_default();
+            if current.trim().is_empty() || current == baseline || current == pasted_text {
+                continue;
+            }
+            if !last_seen.is_empty() && current == last_seen {
+                // User finished editing (stable across two polls) -> submit /learn
+                break;
+            }
+            last_seen = current;
+        }
+
+        if last_seen.trim().is_empty() || last_seen == pasted_text || last_seen == baseline {
+            return;
+        }
+
         tauri::async_runtime::spawn(async move {
             let client = reqwest::Client::new();
             let _ = client
                 .post("http://127.0.0.1:8765/learn")
                 .json(&serde_json::json!({
                     "pasted_text": pasted_text,
-                    "edited_text": edited
+                    "edited_text": last_seen,
+                    "pre_paste_text": baseline,
+                    "app_profile": app_profile
                 }))
                 .send()
                 .await;
@@ -175,4 +213,9 @@ pub fn paste_text_at_cursor(_text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn spawn_post_paste_learn(_pasted_text: String) {}
+pub fn spawn_post_paste_learn(
+    _pasted_text: String,
+    _pre_paste_text: Option<String>,
+    _app_profile: String,
+) {
+}

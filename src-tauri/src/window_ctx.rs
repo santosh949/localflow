@@ -93,7 +93,6 @@ fn uia_is_editable_focused() -> Option<bool> {
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
 pub fn read_focused_text() -> Option<String> {
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,

@@ -462,6 +462,7 @@ fn main() {
                                     Ok(out) => {
                                         if !out.formatted_text.is_empty() {
                                             if ctx.has_text_caret {
+                                                let pre_paste_text = window_ctx::read_focused_text();
                                                 if let Err(e) =
                                                     paste_text_at_cursor(&out.formatted_text)
                                                 {
@@ -471,6 +472,8 @@ fn main() {
                                                 }
                                                 paste::spawn_post_paste_learn(
                                                     out.formatted_text.clone(),
+                                                    pre_paste_text,
+                                                    ctx.profile.as_str().to_string(),
                                                 );
                                                 let msg = format!("Done ({}ms)", out.latency_ms);
                                                 emit_pill_with_text(

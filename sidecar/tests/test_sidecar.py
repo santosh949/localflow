@@ -126,6 +126,27 @@ def test_profile_scoped_dictionary_and_stitching(tmp_path: Path):
     assert "Technical" in code_prompt and "Natural" in chat_prompt
 
 
+def test_span_isolated_three_edit_learning(tmp_path: Path):
+    store = LocalFlowStorage(db_path=tmp_path / "learn.db")
+    # Existing email body before paste should not break extraction
+    pairs = extract_word_corrections(
+        "deploy with cube ctl now",
+        "Hi team,\n\ndeploy with kubectl now\n\nThanks",
+        pre_paste="Hi team,\n\n\n\nThanks",
+    )
+    assert pairs == [("cube ctl", "kubectl")]
+
+    # Casing fix detection
+    case_pairs = extract_word_corrections("use fastapi here", "use FastAPI here")
+    assert case_pairs == [("fastapi", "FastAPI")]
+
+    # Threshold = 3 promotion
+    assert store.record_candidate("cube ctl", "kubectl", threshold=3, app_profile="code") is False
+    assert store.record_candidate("cube ctl", "kubectl", threshold=3, app_profile="code") is False
+    assert store.record_candidate("cube ctl", "kubectl", threshold=3, app_profile="code") is True
+    assert any(d["written_form"] == "kubectl" for d in store.list_dictionary())
+
+
 def test_stream_chunk_and_finish_stitching():
     t = np.linspace(0, 0.2, 3200, endpoint=False, dtype=np.float32)
     wav_bytes = make_wav_bytes(np.zeros_like(t))

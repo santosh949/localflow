@@ -88,6 +88,12 @@ class FormatTextIn(BaseModel):
 class LearnCorrectionIn(BaseModel):
     pasted_text: str
     edited_text: str
+    pre_paste_text: str = ""
+    app_profile: str = "all"
+
+
+class HistoryCorrectionIn(BaseModel):
+    edited_text: str
 
 
 class GroqKeysIn(BaseModel):
@@ -95,23 +101,53 @@ class GroqKeysIn(BaseModel):
     groq_api_key_2: str = ""
 
 
-def extract_word_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
-    """Extract 1-2 word manual corrections using word-level SequenceMatcher."""
-    old_words = re.findall(r"[A-Za-z0-9']+", pasted)
-    new_words = re.findall(r"[A-Za-z0-9']+", edited)
-    if not old_words or not new_words or len(old_words) > 120:
+def _isolate_pasted_span(pasted: str, edited: str, pre_paste: str = "") -> str:
+    """Isolate the edited pasted region when textbox already held surrounding text."""
+    if not pre_paste:
+        return edited
+    # Trim matching prefix and suffix shared with pre_paste
+    prefix = 0
+    limit = min(len(pre_paste), len(edited))
+    while prefix < limit and pre_paste[prefix] == edited[prefix]:
+        prefix += 1
+    suffix = 0
+    rem_pre = len(pre_paste) - prefix
+    rem_ed = len(edited) - prefix
+    while suffix < min(rem_pre, rem_ed) and pre_paste[len(pre_paste) - 1 - suffix] == edited[len(edited) - 1 - suffix]:
+        suffix += 1
+    span = edited[prefix : len(edited) - suffix if suffix > 0 else len(edited)].strip()
+    return span or edited
+
+
+def extract_word_corrections(
+    pasted: str, edited: str, pre_paste: str = ""
+) -> list[tuple[str, str]]:
+    """Extract 1-3 word manual corrections (including casing/hyphen fixes) from pasted span."""
+    target = _isolate_pasted_span(pasted, edited, pre_paste=pre_paste)
+    old_words = re.findall(r"[A-Za-z0-9'._-]+", pasted)
+    new_words = re.findall(r"[A-Za-z0-9'._-]+", target)
+    if not old_words or not new_words:
+        return []
+    if len(new_words) > max(len(old_words) + 8, int(len(old_words) * 2.2)) and len(old_words) <= 60:
         return []
 
     sm = difflib.SequenceMatcher(None, [w.lower() for w in old_words], [w.lower() for w in new_words])
-    if sm.ratio() < 0.75 or abs(len(old_words) - len(new_words)) > 2:
+    if sm.ratio() < 0.55:
         return []
     learned: list[tuple[str, str]] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "replace" and 1 <= (i2 - i1) <= 2 and 1 <= (j2 - j1) <= 2:
+        if tag == "replace" and 1 <= (i2 - i1) <= 3 and 1 <= (j2 - j1) <= 3:
             spoken = " ".join(old_words[i1:i2])
             written = " ".join(new_words[j1:j2])
-            if spoken.lower() != written.lower() and len(spoken) >= 2:
+            if spoken != written and len(spoken) >= 2:
                 learned.append((spoken, written))
+        elif tag == "equal":
+            # Also catch pure casing fixes (e.g. "fastapi" -> "FastAPI")
+            for k in range(i2 - i1):
+                sw = old_words[i1 + k]
+                ww = new_words[j1 + k]
+                if sw != ww and sw.lower() == ww.lower() and any(c.isupper() for c in ww[1:]):
+                    learned.append((sw, ww))
     return learned
 
 
@@ -491,15 +527,46 @@ def save_config(body: GroqKeysIn):
 
 @app.post("/learn")
 def learn_corrections(body: LearnCorrectionIn):
-    pairs = extract_word_corrections(body.pasted_text, body.edited_text)
+    pairs = extract_word_corrections(body.pasted_text, body.edited_text, pre_paste=body.pre_paste_text)
     promoted: list[dict[str, str]] = []
     candidates: list[dict[str, str]] = []
     for spoken, written in pairs:
-        if storage.record_candidate(spoken, written, threshold=2):
+        if storage.record_candidate(spoken, written, threshold=3, app_profile=body.app_profile):
             promoted.append({"spoken": spoken, "written": written})
         else:
             candidates.append({"spoken": spoken, "written": written})
     return {"learned": promoted, "candidates": candidates}
+
+
+@app.get("/learning/candidates")
+def get_learning_candidates():
+    return {"items": storage.list_candidates()}
+
+
+@app.post("/learning/candidates/{candidate_id}/promote")
+def promote_learning_candidate(candidate_id: int):
+    if not storage.promote_candidate(candidate_id):
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    return {"ok": True}
+
+
+@app.delete("/learning/candidates/{candidate_id}")
+def dismiss_learning_candidate(candidate_id: int):
+    storage.dismiss_candidate(candidate_id)
+    return {"ok": True}
+
+
+@app.post("/history/{history_id}/correct")
+def correct_history_and_learn(history_id: int, body: HistoryCorrectionIn):
+    item = storage.get_history_item(history_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="History item not found")
+    pairs = extract_word_corrections(item["formatted_text"], body.edited_text)
+    storage.update_history_text(history_id, body.edited_text.strip())
+    prof = item.get("app_profile") or "all"
+    for spoken, written in pairs:
+        storage.upsert_dictionary(spoken, written, app_profile=prof)
+    return {"ok": True, "learned": [{"spoken": s, "written": w} for s, w in pairs]}
 
 
 if __name__ == "__main__":
