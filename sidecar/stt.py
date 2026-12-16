@@ -80,6 +80,26 @@ class ParakeetSttEngine:
             self.provider = f"faster-whisper:cpu:{cpu_model}"
             self.last_used_at = time.monotonic()
 
+    def warmup(self) -> None:
+        """Run a tiny 0.4s silent pass so CTranslate2/cuDNN CUDA kernels pre-compile before first dictation."""
+        if self._model is None:
+            self.load()
+        assert self._model is not None
+        dummy = np.zeros(6400, dtype=np.float32)
+        try:
+            segs, _ = self._model.transcribe(
+                dummy,
+                language="en",
+                beam_size=1,
+                best_of=1,
+                vad_filter=False,
+                without_timestamps=False,
+            )
+            for _ in segs:
+                pass
+        except Exception:
+            pass
+
     def transcribe(
         self,
         pcm: np.ndarray,

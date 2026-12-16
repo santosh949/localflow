@@ -161,6 +161,18 @@ def test_span_isolated_three_edit_learning(tmp_path: Path):
     assert any(d["written_form"] == "kubectl" for d in store.list_dictionary())
 
 
+def test_stt_warmup_skips_errors_safely():
+    from stt import ParakeetSttEngine
+
+    eng = ParakeetSttEngine()
+    class DummyModel:
+        def transcribe(self, *args, **kwargs):
+            return [], None
+
+    eng._model = DummyModel()
+    eng.warmup()
+
+
 def test_stream_chunk_and_finish_stitching():
     t = np.linspace(0, 0.2, 3200, endpoint=False, dtype=np.float32)
     wav_bytes = make_wav_bytes(np.zeros_like(t))

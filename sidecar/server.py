@@ -42,6 +42,8 @@ _LOAD_TASK: asyncio.Task | None = None
 async def _background_load_stt() -> None:
     try:
         await asyncio.to_thread(stt.load)
+        await asyncio.to_thread(stt.warmup)
+        await formatter.prewarm()
     except FileNotFoundError:
         pass
     except Exception:
