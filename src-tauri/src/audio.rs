@@ -89,9 +89,13 @@ impl AudioRecorder {
             if !at_max && rms >= 0.012 {
                 return None; // Wait for natural pause between clauses
             }
-            std::mem::take(&mut *guard)
+            let overlap = ((src_rate as usize * 160) / 1000).min(guard.len());
+            let keep_tail = guard[guard.len() - overlap..].to_vec();
+            let drained = std::mem::take(&mut *guard);
+            *guard = keep_tail;
+            drained
         };
-        let mono16k = resample_linear(&raw, src_rate, 16000);
+        let mono16k = resample_lanczos(&raw, src_rate, 16000);
         Some(encode_wav_pcm16(&mono16k, 16000))
     }
 
@@ -100,7 +104,7 @@ impl AudioRecorder {
         let raw = self.samples.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
         let total = self.total_samples.lock().map(|g| *g).unwrap_or(raw.len());
         let total_ms = ((total as f64 / self.input_sample_rate.max(1) as f64) * 1000.0) as u64;
-        let mono16k = resample_linear(&raw, self.input_sample_rate, 16000);
+        let mono16k = resample_lanczos(&raw, self.input_sample_rate, 16000);
         (encode_wav_pcm16(&mono16k, 16000), total_ms)
     }
 }
@@ -131,22 +135,57 @@ fn push_mono_f32(
     }
 }
 
-fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-9 {
+        1.0
+    } else {
+        let px = std::f64::consts::PI * x;
+        px.sin() / px
+    }
+}
+
+/// Anti-aliased Lanczos-3 resampler preserving high-frequency consonants when downsampling (e.g. 48k -> 16k).
+fn resample_lanczos(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if input.is_empty() || src_rate == dst_rate {
         return input.to_vec();
     }
     let ratio = src_rate as f64 / dst_rate as f64;
     let out_len = ((input.len() as f64) / ratio).round() as usize;
+    let a = 3.0_f64;
+    let scale = if ratio > 1.0 { 1.0 / ratio } else { 1.0 };
+    let support = (a / scale).ceil() as isize;
     let mut out = Vec::with_capacity(out_len);
+
     for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let s0 = input.get(idx).copied().unwrap_or(0.0);
-        let s1 = input.get(idx + 1).copied().unwrap_or(s0);
-        out.push(s0 + (s1 - s0) * frac);
+        let center = i as f64 * ratio;
+        let left = (center.floor() as isize - support).max(0);
+        let right = (center.ceil() as isize + support).min(input.len() as isize - 1);
+        let mut sum = 0.0_f64;
+        let mut norm = 0.0_f64;
+        for j in left..=right {
+            let dx = (j as f64 - center) * scale;
+            if dx.abs() < a {
+                let w = sinc(dx) * sinc(dx / a);
+                sum += input[j as usize] as f64 * w;
+                norm += w;
+            }
+        }
+        out.push(if norm.abs() > 1e-9 { (sum / norm) as f32 } else { 0.0 });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanczos_downsamples_48k_to_16k_cleanly() {
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let out = resample_lanczos(&input, 48000, 16000);
+        assert_eq!(out.len(), 1600);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 0.6));
+    }
 }
 
 fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {

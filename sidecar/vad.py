@@ -25,7 +25,7 @@ class SileroVadTrimmer:
             except Exception:
                 self._vad = None
 
-    def trim(self, pcm: np.ndarray, pad_ms: int = 120) -> np.ndarray:
+    def trim(self, pcm: np.ndarray, pad_ms: int = 160) -> np.ndarray:
         """Return speech-containing audio with small padding, or empty array if only silence."""
         if pcm.size == 0:
             return pcm
@@ -57,9 +57,18 @@ class SileroVadTrimmer:
 
         if not segments:
             return np.array([], dtype=np.float32)
-        return np.concatenate(segments)
+        if len(segments) == 1:
+            return segments[0]
+        # Pad 180ms silence between VAD chunks so fast speech word boundaries don't smear together
+        gap = np.zeros(int(0.18 * self.sample_rate), dtype=np.float32)
+        spaced: list[np.ndarray] = []
+        for idx, seg in enumerate(segments):
+            if idx > 0:
+                spaced.append(gap)
+            spaced.append(seg)
+        return np.concatenate(spaced)
 
-    def _trim_with_rms(self, audio: np.ndarray, pad_ms: int = 120) -> np.ndarray:
+    def _trim_with_rms(self, audio: np.ndarray, pad_ms: int = 160) -> np.ndarray:
         frame_len = max(1, int(self.sample_rate * 0.02))  # 20 ms
         n_frames = len(audio) // frame_len
         if n_frames == 0:

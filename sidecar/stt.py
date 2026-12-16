@@ -81,7 +81,11 @@ class ParakeetSttEngine:
             self.last_used_at = time.monotonic()
 
     def transcribe(
-        self, pcm: np.ndarray, sample_rate: int = 16000, initial_prompt: str | None = None
+        self,
+        pcm: np.ndarray,
+        sample_rate: int = 16000,
+        initial_prompt: str | None = None,
+        hotwords: str | None = None,
     ) -> str:
         """Transcribe 16 kHz mono float32 PCM into raw English text."""
         if pcm.size == 0:
@@ -98,15 +102,16 @@ class ParakeetSttEngine:
         segments, _ = self._model.transcribe(
             pcm.astype(np.float32, copy=False),
             language="en",
-            beam_size=3,
+            beam_size=4,
             best_of=1,
             vad_filter=False,
             condition_on_previous_text=False,
-            repetition_penalty=1.15,
+            repetition_penalty=1.05,
             no_repeat_ngram_size=3,
             no_speech_threshold=0.5,
-            without_timestamps=True,
+            without_timestamps=False,
             initial_prompt=initial_prompt,
+            hotwords=hotwords,
         )
         kept = []
         for seg in segments:
