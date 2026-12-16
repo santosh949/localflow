@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 const SIDECAR = "http://127.0.0.1:8765";
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.0.1";
 // Set your GitHub repo slug ("username/localflow") to enable automatic update notifications
 const GITHUB_REPO = "santosh949/localflow";
 
@@ -446,9 +446,13 @@ export function Dashboard() {
             </a>
           )}
           <div className="status-chip">
-            <span className={`status-dot ${health ? "ok" : "off"}`} />
+            <span className={`status-dot ${health ? (health.stt_loaded ? "ok" : "warn") : "off"}`} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {health ? String(health.stt_provider) : "Sidecar Offline"}
+              {health
+                ? health.stt_loaded
+                  ? String(health.stt_provider)
+                  : "Warming AI Engine..."
+                : "Sidecar Offline"}
             </span>
           </div>
         </div>
@@ -494,7 +498,7 @@ export function Dashboard() {
               <div className="bento-card">
                 <span className="bento-label">Active Pipeline</span>
                 <div className="bento-val" style={{ fontSize: 16 }}>
-                  {health ? (isCuda ? "RTX CUDA Active" : "CPU Fallback") : "Offline"}
+                  {health ? (health.stt_loaded ? (isCuda ? "RTX CUDA Active" : "CPU Fallback") : "Warming CUDA...") : "Offline"}
                 </div>
                 <span className="bento-sub">
                   {sttLabel} • {health?.groq_configured ? "Groq + Ollama" : "Ollama"}
@@ -1191,7 +1195,7 @@ export function Dashboard() {
                   <h4>Native Shell</h4>
                   <p>Tauri v2 (Rust) • WH_KEYBOARD_LL • WASAPI • Win32 SendInput</p>
                 </div>
-                <span className="chip">v2.0.0</span>
+                <span className="chip">v2.0.1</span>
               </div>
             </div>
           </div>

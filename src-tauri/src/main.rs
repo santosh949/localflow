@@ -42,6 +42,9 @@ fn find_sidecar_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
         candidates.push(cwd);
     }
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("_up_"));
+        }
         let mut cur = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..5 {
             if let Some(dir) = cur {
@@ -50,7 +53,12 @@ fn find_sidecar_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
             }
         }
     }
-    for base in candidates {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app).join("LocalFlow"));
+    }
+
+    // First look for an existing ready venv + server.py
+    for base in &candidates {
         let sidecar_dir = base.join("sidecar");
         let py = sidecar_dir.join(".venv").join("Scripts").join("python.exe");
         let srv = sidecar_dir.join("server.py");
@@ -58,13 +66,44 @@ fn find_sidecar_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
             return Some((sidecar_dir, py, srv));
         }
     }
+
+    // Fallback: if bundled sidecar/server.py exists next to exe without .venv yet, check if system/installed venv exists
+    for base in &candidates {
+        let sidecar_dir = base.join("sidecar");
+        let srv = sidecar_dir.join("server.py");
+        if srv.exists() {
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                let shared_py = PathBuf::from(local_app)
+                    .join("LocalFlow")
+                    .join("sidecar")
+                    .join(".venv")
+                    .join("Scripts")
+                    .join("python.exe");
+                if shared_py.exists() {
+                    return Some((sidecar_dir, shared_py, srv));
+                }
+            }
+        }
+    }
     None
 }
+
+static LAST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn spawn_sidecar_if_needed() -> Option<Child> {
     if std::net::TcpStream::connect("127.0.0.1:8765").is_ok() {
         return None;
     }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_SPAWN_MS.load(Ordering::Relaxed);
+    if prev > 0 && now_ms.saturating_sub(prev) < 8000 {
+        return None;
+    }
+    LAST_SPAWN_MS.store(now_ms, Ordering::Relaxed);
+
     let (sidecar_dir, py, srv) = find_sidecar_paths()?;
     let mut cmd = Command::new(py);
     cmd.arg(srv).current_dir(sidecar_dir);

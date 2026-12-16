@@ -36,6 +36,27 @@ _STREAM_SESSIONS: dict[str, dict[int, str]] = {}
 
 
 IDLE_UNLOAD_SECONDS = 300  # 5 minutes
+_LOAD_TASK: asyncio.Task | None = None
+
+
+async def _background_load_stt() -> None:
+    try:
+        await asyncio.to_thread(stt.load)
+    except FileNotFoundError:
+        pass
+    except Exception:
+        pass
+
+
+async def _ensure_stt_loaded() -> None:
+    global _LOAD_TASK
+    if stt.is_loaded:
+        return
+    if _LOAD_TASK is not None and not _LOAD_TASK.done():
+        await _LOAD_TASK
+        return
+    if not stt.is_loaded:
+        await asyncio.to_thread(stt.load)
 
 
 async def _idle_unload_loop() -> None:
@@ -47,15 +68,15 @@ async def _idle_unload_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    try:
-        stt.load()
-    except FileNotFoundError:
-        pass
+    global _LOAD_TASK
+    _LOAD_TASK = asyncio.create_task(_background_load_stt())
     task = asyncio.create_task(_idle_unload_loop())
     try:
         yield
     finally:
         task.cancel()
+        if _LOAD_TASK is not None and not _LOAD_TASK.done():
+            _LOAD_TASK.cancel()
 
 
 app = FastAPI(title="LocalFlow Sidecar", version="0.1.0", lifespan=lifespan)
@@ -165,6 +186,7 @@ def health():
     return {
         "status": "ok",
         "stt_loaded": stt.is_loaded,
+        "stt_loading": bool(_LOAD_TASK is not None and not _LOAD_TASK.done()),
         "stt_provider": stt.provider,
         "groq_configured": bool(formatter.groq_api_key or os.environ.get("GROQ_API_KEY")),
         "ollama_model": formatter.ollama_model,
@@ -239,6 +261,7 @@ async def transcribe_audio(
     audio_ms = int((len(trimmed) / 16000.0) * 1000)
 
     try:
+        await _ensure_stt_loaded()
         prompt_hint, hotwords = _build_stt_hints(app_profile)
         raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint, hotwords=hotwords)
     except FileNotFoundError as exc:
@@ -299,6 +322,7 @@ async def stream_chunk(
     sess = _STREAM_SESSIONS.setdefault(session_id, {})
     prev_context = " ".join(sess[k] for k in sorted(sess.keys()) if k < chunk_index and sess[k])
     try:
+        await _ensure_stt_loaded()
         text, _ = _transcribe_wav_bytes(wav_bytes, prev_context=prev_context, app_profile=app_profile)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -327,6 +351,7 @@ async def stream_finish(
         wav_bytes = await audio.read()
         if len(wav_bytes) > 44:
             try:
+                await _ensure_stt_loaded()
                 tail_text, tail_ms = _transcribe_wav_bytes(
                     wav_bytes, prev_context=prev_context, app_profile=app_profile
                 )
