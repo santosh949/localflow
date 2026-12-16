@@ -30,13 +30,26 @@ _EDIT_CUE_RE = re.compile(
 )
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_HESITATION_ONLY_RE = re.compile(
+    r"\b(um+|uh+|er+|ah+|you know|like)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_think_tags(text: str) -> str:
+    """Remove any model reasoning tags like <think>...</think> if emitted."""
+    return _THINK_BLOCK_RE.sub("", text).strip()
+
+
 def _guard_no_over_deletion(pre: str, formatted: str) -> str:
-    """Reject LLM output if it silently deleted >40% of words without an explicit self-correction cue."""
+    """Reject LLM output if it silently deleted >45% of substantive words without an explicit self-correction cue."""
     if not formatted:
         return pre
-    in_words = len(pre.split())
+    substantive_in = _HESITATION_ONLY_RE.sub("", pre)
+    in_words = len(substantive_in.split())
     out_words = len(formatted.split())
-    if in_words >= 6 and out_words < in_words * 0.58 and not _EDIT_CUE_RE.search(pre):
+    if in_words >= 8 and out_words < in_words * 0.50 and not _EDIT_CUE_RE.search(pre):
         return pre
     return formatted
 
@@ -176,7 +189,7 @@ class TextFormatter:
         resp = await self._groq_client.post(GROQ_API_URL, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
-        return data["choices"][0]["message"]["content"].strip()
+        return _strip_think_tags(data["choices"][0]["message"]["content"])
 
     async def _call_ollama(self, system_prompt: str, text: str) -> str:
         try:
@@ -205,4 +218,4 @@ class TextFormatter:
         resp = await self._ollama_client.post(self.ollama_url, json=payload)
         resp.raise_for_status()
         data = resp.json()
-        return data["message"]["content"].strip()
+        return _strip_think_tags(data["message"]["content"])

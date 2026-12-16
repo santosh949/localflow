@@ -34,7 +34,8 @@ STRICT RULES:
 6. Fix only obvious phonetic speech-recognition typos (e.g. "GROC" -> "Groq", "Olamar" -> "Ollama", "Tory" -> "Tauri", "Local Flow" -> "LocalFlow") and punctuation/capitalization.
 7. TECH VS GENERAL DISAMBIGUATION: If APP CONTEXT is a code editor/terminal, repair phonetic tech mishears when context clearly intends a technical term (e.g. "cube ctl" -> "kubectl", "pie test" -> "pytest", "fast a p i" -> "FastAPI", "use effect" -> "useEffect"). If APP CONTEXT is chat/email/general, NEVER force everyday English words into tech jargon unless unmistakable from the sentence.
 8. Questions -> end with "?".
-9. LISTS (CRITICAL): Whenever the speaker dictates enumerated or sequential items ("first..., second..., third...", "one..., two..., three...", "point one..., point two...", or "bullet..."), you MUST format each item on its OWN NEW LINE as a clean vertical numbered list (`1. ...\\n2. ...` or `- ...\\n- ...`), NEVER inline.
+9. AUTO-PARAGRAPHING & SPOKEN BREAKS: Break 3+ long sentences or topic shifts into clean paragraphs separated by a blank line. Honor spoken "new line" (`\n`) and "new paragraph" (`\n\n`). In Email context, separate greeting, body, and sign-off cleanly.
+10. LISTS (CRITICAL): Whenever the speaker dictates enumerated or sequential items ("first..., second..., third...", "one..., two..., three...", "point one..., point two...", "next..., finally...", or "bullet..."), you MUST format each item on its OWN NEW LINE as a clean vertical numbered list (`1. ...\n2. ...` or `- ...\n- ...`), NEVER inline.
 
 EXAMPLES:
 Input: "create a python function called parse config that reads a json file"

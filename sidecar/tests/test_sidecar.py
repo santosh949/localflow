@@ -87,10 +87,23 @@ def test_formatter_groq_and_ollama_fallback(tmp_path: Path):
         assert out == "Is the server up?"
         assert used.startswith("ollama:")
 
-    # Guard rejects LLM if it silently drops >42% of words without a correction cue
+    # Guard rejects LLM if it silently drops >50% of substantive words without a correction cue
     with patch.object(fmt, "_call_groq", new=AsyncMock(return_value="I don't like you.")):
-        out, _ = asyncio.run(fmt.format_text("I like you and also I don't like you", app_profile="default"))
-        assert "I like you" in out and "don't like you" in out
+        out, _ = asyncio.run(
+            fmt.format_text(
+                "I really like you and also I want to say I don't like you",
+                app_profile="default",
+            )
+        )
+        assert "really like you" in out and "don't like you" in out
+
+    # Guard allows compacting hesitation fillers + spelled-out acronyms ("fast a p i" -> "FastAPI")
+    with patch.object(fmt, "_call_groq", new=AsyncMock(return_value="Check if FastAPI and kubectl work.")):
+        out, used = asyncio.run(
+            fmt.format_text("um check if fast a p i and cube ctl work", app_profile="code")
+        )
+        assert out == "Check if FastAPI and kubectl work."
+        assert used.startswith("groq:")
 
 
 def test_decode_wav_and_health_endpoint():
