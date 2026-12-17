@@ -119,3 +119,37 @@ def test_delayed_cuda_error_falls_back_to_cpu(tmp_path):
                                         ("DELETE", "/dictionary/1"), ("POST", "/learn")])
 def test_writes_require_authentication(method, path):
     assert TestClient(server.app).request(method, path).status_code == 401
+
+
+def test_cancel_while_formatting_skips_history():
+    import asyncio
+    import httpx
+
+    async def exercise():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_format(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return "Do not save", "test"
+
+        sid = "in-flight"
+        server._STREAM_SESSIONS[sid] = {0: "Do not save"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                    base_url="http://localhost",
+                                    headers={"Authorization": "Bearer " + server.TOKEN}) as api:
+            with patch.object(server.formatter, "format_text", new=slow_format), \
+                 patch.object(server.storage, "add_history") as history:
+                pending = asyncio.create_task(api.post("/stream/finish", data={
+                    "session_id": sid, "expected_chunks": 1}))
+                await asyncio.wait_for(started.wait(), 3)
+                assert (await api.post("/stream/cancel", data={"session_id": sid})).is_success
+                release.set()
+                assert (await pending).status_code == 409
+                history.assert_not_called()
+                server._CANCELLED[sid] -= 610
+                server.expire_sessions()
+                assert sid not in server._CANCELLED
+
+    asyncio.run(exercise())

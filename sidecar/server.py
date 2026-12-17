@@ -39,6 +39,13 @@ _STREAM_SESSIONS: dict[str, dict[int, str]] = {}
 
 TOKEN = os.environ.pop("LOCALFLOW_TOKEN", "") or secrets.token_hex(32)
 _LAST_SEEN: dict[str, float] = {}
+_CANCELLED: dict[str, float] = {}
+
+
+def check_cancelled(sid: str):
+    if sid in _CANCELLED:
+        raise HTTPException(409, "Dictation cancelled")
+
 
 
 def discard_session(sid: str):
@@ -47,6 +54,9 @@ def discard_session(sid: str):
 
 
 def expire_sessions():
+    for sid, stamp in list(_CANCELLED.items()):
+        if time.monotonic() - stamp > 600:
+            _CANCELLED.pop(sid, None)
     for sid, stamp in list(_LAST_SEEN.items()):
         if time.monotonic() - stamp > 600:
             discard_session(sid)
@@ -108,6 +118,7 @@ async def authenticate(request, call_next):
 
 @app.post("/stream/cancel")
 async def cancel(session_id: str = Form(...)):
+    _CANCELLED[session_id] = time.monotonic()
     discard_session(session_id)
     return {"ok": True}
 
@@ -352,6 +363,7 @@ async def stream_chunk(
     audio: UploadFile = File(...),
 ):
     wav_bytes = await audio.read()
+    check_cancelled(session_id)
     _LAST_SEEN[session_id] = time.monotonic()
     sess = _STREAM_SESSIONS.setdefault(session_id, {})
     prev_context = " ".join(sess[k] for k in sorted(sess.keys()) if k < chunk_index and sess[k])
@@ -363,6 +375,7 @@ async def stream_chunk(
             )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    check_cancelled(session_id)
     sess[chunk_index] = text
     return {"ok": True, "text": text}
 
@@ -380,6 +393,7 @@ async def stream_finish(
     audio: UploadFile | None = File(None),
 ):
     t0 = time.perf_counter()
+    check_cancelled(session_id)
     chunks = discard_session(session_id)
     if len(chunks) != expected_chunks or any(i not in chunks for i in range(expected_chunks)):
         raise HTTPException(409, "Missing audio chunks; repeat dictation")
@@ -399,6 +413,7 @@ async def stream_finish(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    check_cancelled(session_id)
     if tail_text:
         ordered.append(tail_text)
     raw_text = _stitch_chunk_texts(ordered)
@@ -411,6 +426,7 @@ async def stream_finish(
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
+    check_cancelled(session_id)
     if formatted_text and not private_mode:
         storage.add_history(
             app_name=app_name,
