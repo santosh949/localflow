@@ -1,5 +1,5 @@
 #[cfg(windows)]
-pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
+pub fn paste_text_at_cursor(text: &str, target: &crate::focus::Target, private_mode: bool) -> Result<(), String> {
     use std::ffi::c_void;
     use std::ptr::copy_nonoverlapping;
     use std::thread;
@@ -66,7 +66,27 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
         res
     }
 
-    fn send_ctrl_v() {
+    // Keep rich clipboard data intact. Use Unicode keystrokes for non-text formats.
+    unsafe fn type_unicode(text: &str) -> Result<(), String> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE;
+        let mut inputs = Vec::new();
+        for unit in text.replace("\r\n", "\n").replace('\n', "\r").encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                        wScan: unit, dwFlags: flags, ..Default::default()
+                    }},
+                });
+            }
+        }
+        if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != inputs.len() as u32 {
+            return Err("Unicode input blocked".into());
+        }
+        Ok(())
+    }
+
+    fn send_ctrl_v() -> bool {
         let make_key = |vk: VIRTUAL_KEY, flags| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -86,7 +106,7 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
             make_key(VK_CONTROL, KEYEVENTF_KEYUP),
         ];
         unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
         }
     }
 
@@ -95,19 +115,30 @@ pub fn paste_text_at_cursor(text: &str) -> Result<(), String> {
     }
 
     unsafe {
+        use windows::Win32::System::DataExchange::CountClipboardFormats;
+        if private_mode {
+            if !target.current() { return Err("Focus changed".into()); }
+            return type_unicode(text);
+        }
         let previous = read_clipboard_text();
+        if !target.current() { return Err("Focus changed".into()); }
+        if previous.is_none() || CountClipboardFormats() > 3 {
+            return type_unicode(text);
+        }
         write_clipboard_text(text)?;
 
-        send_ctrl_v();
+        let sequence = windows::Win32::System::DataExchange::GetClipboardSequenceNumber();
+        let sent = target.current() && send_ctrl_v();
 
         if let Some(prev) = previous {
             std::thread::spawn(move || {
                 thread::sleep(Duration::from_millis(110));
-                unsafe {
+                if windows::Win32::System::DataExchange::GetClipboardSequenceNumber() == sequence {
                     let _ = write_clipboard_text(&prev);
                 }
             });
         }
+        if !sent { return Err("Paste blocked".into()); }
     }
 
     Ok(())
@@ -155,6 +186,7 @@ fn read_focused_fallback_wm_gettext() -> Option<String> {
 
 #[cfg(windows)]
 pub fn spawn_post_paste_learn(
+    target: crate::focus::Target,
     pasted_text: String,
     pre_paste_text: Option<String>,
     app_profile: String,
@@ -166,7 +198,7 @@ pub fn spawn_post_paste_learn(
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
         let initial_fg = unsafe { GetForegroundWindow().0 as isize };
-        if initial_fg == 0 {
+        if initial_fg == 0 || !target.current() {
             return;
         }
         let baseline = pre_paste_text.unwrap_or_default();
@@ -175,12 +207,13 @@ pub fn spawn_post_paste_learn(
         for wait_secs in [3u64, 4u64, 7u64] {
             std::thread::sleep(std::time::Duration::from_secs(wait_secs));
             let cur_fg = unsafe { GetForegroundWindow().0 as isize };
-            if cur_fg != initial_fg {
-                break;
+            if cur_fg != initial_fg || !target.current() {
+                return;
             }
             let current = crate::window_ctx::read_focused_text()
                 .or_else(read_focused_fallback_wm_gettext)
                 .unwrap_or_default();
+            if !target.current() { return; }
             if current.trim().is_empty() || current == baseline || current == pasted_text {
                 continue;
             }
@@ -196,9 +229,9 @@ pub fn spawn_post_paste_learn(
         }
 
         tauri::async_runtime::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = crate::local_client();
             let _ = client
-                .post("http://127.0.0.1:8765/learn")
+                .post(crate::api("/learn")).bearer_auth(&crate::session().1)
                 .json(&serde_json::json!({
                     "pasted_text": pasted_text,
                     "edited_text": last_seen,

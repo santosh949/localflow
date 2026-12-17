@@ -59,6 +59,13 @@ class ParakeetSttEngine:
 
         cache_dir = str(default_models_dir() / "faster-whisper")
         try:
+            import ctranslate2
+            if not ctranslate2.get_cuda_device_count():
+                raise RuntimeError("CUDA unavailable")
+            if os.name == "nt":
+                import ctypes
+                ctypes.WinDLL("cublas64_12.dll")
+                ctypes.WinDLL("cudnn64_9.dll")
             self._model = WhisperModel(
                 self.model_name,
                 device="cuda",
@@ -66,9 +73,11 @@ class ParakeetSttEngine:
                 download_root=cache_dir,
             )
             self.provider = "faster-whisper:cuda"
+            self._check_cuda()
             self.last_used_at = time.monotonic()
             return
         except Exception:
+            self.unload()
             # No NVIDIA GPU / CUDA -> use lighter distil-small.en (~300MB RAM, <1s on CPU)
             cpu_model = "distil-small.en"
             self._model = WhisperModel(
@@ -80,11 +89,19 @@ class ParakeetSttEngine:
             self.provider = f"faster-whisper:cpu:{cpu_model}"
             self.last_used_at = time.monotonic()
 
+    def _check_cuda(self) -> None:
+        # Some CUDA library failures are delayed until the first decoder iteration.
+        frames = np.zeros(6400, dtype=np.float32)
+        segments, _ = self._model.transcribe(frames, language="en", beam_size=1, vad_filter=False)
+        list(segments)
+
     def warmup(self) -> None:
         """Run a tiny 0.4s silent pass so CTranslate2/cuDNN CUDA kernels pre-compile before first dictation."""
         if self._model is None:
             self.load()
         assert self._model is not None
+        if self.provider.endswith(":cuda"):
+            return
         dummy = np.zeros(6400, dtype=np.float32)
         try:
             segs, _ = self._model.transcribe(
@@ -130,7 +147,8 @@ class ParakeetSttEngine:
             no_repeat_ngram_size=3,
             no_speech_threshold=0.5,
             without_timestamps=False,
-            initial_prompt=initial_prompt,
+            # The small English decoder can truncate speech when fed transcript history.
+            initial_prompt=None if ":cpu:" in self.provider else initial_prompt,
             hotwords=hotwords,
         )
         kept = []

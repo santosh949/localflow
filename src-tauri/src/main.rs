@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod focus;
 mod hotkey;
 mod os_features;
 mod paste;
@@ -9,9 +10,7 @@ mod window_ctx;
 use audio::AudioRecorder;
 use hotkey::{set_active_hotkey_vk, spawn_hotkey_listener, HotkeyEvent};
 use paste::paste_text_at_cursor;
-use serde::Deserialize;
-use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -24,9 +23,18 @@ use tauri::{
 };
 use window_ctx::detect_foreground_context;
 
+mod engine;
+use engine::*;
+
+#[tauri::command]
+fn sidecar_session() -> (u16, String) {
+    session().clone()
+}
+
 struct AppSettings {
     raw_mode: bool,
     prefer_local: bool,
+    private_mode: bool,
     mute_while_recording: bool,
     audio_chime: bool,
 }
@@ -36,111 +44,19 @@ struct SharedState {
     sidecar: Mutex<Option<Child>>,
 }
 
-fn find_sidecar_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("_up_"));
-        }
-        let mut cur = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..5 {
-            if let Some(dir) = cur {
-                candidates.push(dir.clone());
-                cur = dir.parent().map(|p| p.to_path_buf());
-            }
-        }
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app).join("LocalFlow"));
-    }
-
-    // First look for an existing ready venv + server.py
-    for base in &candidates {
-        let sidecar_dir = base.join("sidecar");
-        let py = sidecar_dir.join(".venv").join("Scripts").join("python.exe");
-        let srv = sidecar_dir.join("server.py");
-        if py.exists() && srv.exists() {
-            return Some((sidecar_dir, py, srv));
-        }
-    }
-
-    // Fallback: if bundled sidecar/server.py exists next to exe without .venv yet, check if system/installed venv exists
-    for base in &candidates {
-        let sidecar_dir = base.join("sidecar");
-        let srv = sidecar_dir.join("server.py");
-        if srv.exists() {
-            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                let shared_py = PathBuf::from(local_app)
-                    .join("LocalFlow")
-                    .join("sidecar")
-                    .join(".venv")
-                    .join("Scripts")
-                    .join("python.exe");
-                if shared_py.exists() {
-                    return Some((sidecar_dir, shared_py, srv));
-                }
-            }
-        }
-    }
-    None
-}
-
-static LAST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn spawn_sidecar_if_needed() -> Option<Child> {
-    if std::net::TcpStream::connect("127.0.0.1:8765").is_ok() {
-        return None;
-    }
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let prev = LAST_SPAWN_MS.load(Ordering::Relaxed);
-    if prev > 0 && now_ms.saturating_sub(prev) < 8000 {
-        return None;
-    }
-    LAST_SPAWN_MS.store(now_ms, Ordering::Relaxed);
-
-    let (sidecar_dir, py, srv) = find_sidecar_paths()?;
-    let mut cmd = Command::new(py);
-    cmd.arg(srv).current_dir(sidecar_dir);
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let log_dir = PathBuf::from(appdata).join("LocalFlow");
-        let _ = std::fs::create_dir_all(&log_dir);
-        if let Ok(log_file) = std::fs::File::create(log_dir.join("sidecar.log")) {
-            if let Ok(err_file) = log_file.try_clone() {
-                cmd.stdout(log_file).stderr(err_file);
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    cmd.spawn().ok()
-}
-
-#[derive(Deserialize)]
-struct SidecarTranscribeResp {
-    formatted_text: String,
-    latency_ms: u64,
-}
-
 #[tauri::command]
 fn update_settings(
     state: State<'_, SharedState>,
     raw_mode: bool,
     prefer_local: bool,
+    private_mode: bool,
     mute_while_recording: Option<bool>,
     audio_chime: Option<bool>,
 ) -> Result<(), String> {
     let mut guard = state.settings.lock().map_err(|e| e.to_string())?;
     guard.raw_mode = raw_mode;
     guard.prefer_local = prefer_local;
+    guard.private_mode = private_mode;
     if let Some(m) = mute_while_recording {
         guard.mute_while_recording = m;
     }
@@ -243,70 +159,6 @@ fn configure_pill_noactivate(app: &AppHandle) {
 #[cfg(not(windows))]
 fn configure_pill_noactivate(_app: &AppHandle) {}
 
-async fn send_stream_chunk(
-    client: &reqwest::Client,
-    session_id: &str,
-    chunk_index: u32,
-    wav_bytes: Vec<u8>,
-) -> Result<(), String> {
-    let part = reqwest::multipart::Part::bytes(wav_bytes)
-        .file_name("chunk.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new()
-        .text("session_id", session_id.to_string())
-        .text("chunk_index", chunk_index.to_string())
-        .part("audio", part);
-    client
-        .post("http://127.0.0.1:8765/stream/chunk")
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| format!("Sidecar unreachable: {e}"))?;
-    Ok(())
-}
-
-async fn finish_stream_to_sidecar(
-    client: &reqwest::Client,
-    session_id: &str,
-    wav_bytes: Vec<u8>,
-    total_audio_ms: u64,
-    app_name: String,
-    app_profile: String,
-    raw_mode: bool,
-    prefer_local: bool,
-) -> Result<SidecarTranscribeResp, String> {
-    let part = reqwest::multipart::Part::bytes(wav_bytes)
-        .file_name("tail.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-
-    let form = reqwest::multipart::Form::new()
-        .text("session_id", session_id.to_string())
-        .text("app_name", app_name)
-        .text("app_profile", app_profile)
-        .text("raw_mode", raw_mode.to_string())
-        .text("prefer_local", prefer_local.to_string())
-        .text("total_audio_ms", total_audio_ms.to_string())
-        .part("audio", part);
-
-    let resp = client
-        .post("http://127.0.0.1:8765/stream/finish")
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| format!("Sidecar unreachable: {e}"))?;
-
-    if !resp.status().is_success() {
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("Sidecar error: {txt}"));
-    }
-
-    resp.json::<SidecarTranscribeResp>()
-        .await
-        .map_err(|e| format!("Invalid sidecar JSON: {e}"))
-}
-
 fn main() {
     let (tx, rx) = mpsc::channel::<HotkeyEvent>();
     spawn_hotkey_listener(tx);
@@ -316,7 +168,8 @@ fn main() {
         .manage(SharedState {
             settings: Mutex::new(AppSettings {
                 raw_mode: false,
-                prefer_local: false,
+                prefer_local: true,
+                private_mode: true,
                 mute_while_recording: false,
                 audio_chime: true,
             }),
@@ -331,6 +184,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            sidecar_session,
             update_settings,
             hide_pill,
             set_hotkey,
@@ -361,13 +215,15 @@ fn main() {
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-                let http_client = reqwest::Client::new();
+                let http_client = local_client();
                 struct ActiveSession {
                     rec: AudioRecorder,
                     session_id: String,
                     stop_flag: Arc<AtomicBool>,
-                    upload_lock: Arc<tokio::sync::Mutex<()>>,
+                    upload_lock: Arc<tokio::sync::Mutex<UploadState>>,
                     was_muted: Option<bool>,
+                    target: Option<focus::Target>,
+                    generation: u64,
                 }
                 let mut active: Option<ActiveSession> = None;
 
@@ -375,6 +231,8 @@ fn main() {
                     match ev {
                         HotkeyEvent::StartListening => {
                             if active.is_none() {
+                                let generation = hotkey::generation();
+                                let target = focus::Target::capture();
                                 let (mute_rec, chime) = app_handle
                                     .state::<SharedState>()
                                     .settings
@@ -399,17 +257,10 @@ fn main() {
                                                 .unwrap_or(0)
                                         );
                                         let stop_flag = Arc::new(AtomicBool::new(false));
-                                        let upload_lock = Arc::new(tokio::sync::Mutex::new(()));
+                                        let upload_lock = Arc::new(tokio::sync::Mutex::new(UploadState::default()));
                                         let (buf, rate) = rec.clone_chunk_handle();
 
-                                        let pre_client = http_client.clone();
-                                        rt.spawn(async move {
-                                            let _ = pre_client
-                                                .post("http://127.0.0.1:8765/stream/start")
-                                                .send()
-                                                .await;
-                                        });
-
+                                        let profile = detect_foreground_context().profile.as_str();
                                         let sf_bg = Arc::clone(&stop_flag);
                                         let ul_bg = Arc::clone(&upload_lock);
                                         let sid_bg = sid.clone();
@@ -424,26 +275,32 @@ fn main() {
                                                 if sf_bg.load(Ordering::Relaxed) {
                                                     break;
                                                 }
-                                                let _guard = ul_bg.lock().await;
+                                                let mut expected = ul_bg.lock().await;
                                                 if sf_bg.load(Ordering::Relaxed) {
                                                     break;
                                                 }
-                                                // 4.0s-8.0s sentence-level silence-boundary chunks
+                                                // Wait for a pause after ten seconds. Cap continuous speech at twenty.
                                                 if let Some(wav) =
                                                     AudioRecorder::drain_wav16k_on_silence(
-                                                        &buf, rate, 4000, 8000,
+                                                        &buf, rate, 10000, 20000,
                                                     )
                                                 {
-                                                    let _ = send_stream_chunk(
-                                                        &cl_bg, &sid_bg, idx, wav,
-                                                    )
-                                                    .await;
+                                                    expected.count += 1;
+                                                    if send_stream_chunk(&cl_bg, &sid_bg, idx, profile, wav.clone()).await.is_err() {
+                                                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                                        if send_stream_chunk(&cl_bg, &sid_bg, idx, profile, wav.clone()).await.is_err() {
+                                                            expected.pending = Some((idx, profile, wav));
+                                                            break;
+                                                        }
+                                                    }
                                                     idx += 1;
                                                 }
                                             }
                                         });
 
                                         active = Some(ActiveSession {
+                                            target,
+                                            generation,
                                             rec,
                                             session_id: sid,
                                             stop_flag,
@@ -469,6 +326,12 @@ fn main() {
                                     let _ = os_features::set_system_mute(false);
                                 }
                                 drop(sess.rec);
+                                let client = http_client.clone();
+                                rt.spawn(async move {
+                                    let _lock = sess.upload_lock.lock().await;
+                                    let _ = client.post(api("/stream/cancel")).bearer_auth(&session().1)
+                                        .form(&[("session_id", sess.session_id)]).send().await;
+                                });
                                 emit_pill(&app_handle, "idle", "Ready");
                             }
                         }
@@ -478,12 +341,12 @@ fn main() {
                                 if matches!(sess.was_muted, Some(false)) {
                                     let _ = os_features::set_system_mute(false);
                                 }
-                                let (raw_mode, prefer_local, chime) = app_handle
+                                let (raw_mode, prefer_local, private_mode, chime) = app_handle
                                     .state::<SharedState>()
                                     .settings
                                     .lock()
-                                    .map(|s| (s.raw_mode, s.prefer_local, s.audio_chime))
-                                    .unwrap_or((false, false, true));
+                                    .map(|s| (s.raw_mode, s.prefer_local, s.private_mode, s.audio_chime))
+                                    .unwrap_or((false, true, true, true));
                                 if chime {
                                     os_features::play_chime(false);
                                 }
@@ -492,9 +355,14 @@ fn main() {
                                 let (tail_wav, total_audio_ms) = sess.rec.stop_to_wav16k();
                                 let ctx = detect_foreground_context();
 
-                                let res = rt.block_on(async {
-                                    let _guard = sess.upload_lock.lock().await;
+                                let finish = async {
+                                    let mut uploads = sess.upload_lock.lock().await;
+                                    if let Some((idx, profile, wav)) = uploads.pending.take() {
+                                        send_stream_chunk(&http_client, &sess.session_id, idx, profile, wav)
+                                            .await.map_err(|_| "Missing audio chunk".to_string())?;
+                                    }
                                     finish_stream_to_sidecar(
+                                        uploads.count,
                                         &http_client,
                                         &sess.session_id,
                                         tail_wav,
@@ -503,27 +371,46 @@ fn main() {
                                         ctx.profile.as_str().to_string(),
                                         raw_mode,
                                         prefer_local,
+                                        private_mode,
                                     )
                                     .await
+                                };
+                                let res = rt.block_on(async {
+                                    tokio::select! {
+                                        biased;
+                                        _ = hotkey::wait_for_escape(sess.generation) => None,
+                                        result = finish => Some(result),
+                                    }
                                 });
+                                if res.is_none() || hotkey::generation() != sess.generation {
+                                    let client = http_client.clone();
+                                    rt.spawn(async move {
+                                        let _guard = sess.upload_lock.lock().await;
+                                        let _ = client.post(api("/stream/cancel")).bearer_auth(&session().1)
+                                            .form(&[("session_id", sess.session_id)]).send().await;
+                                    });
+                                    emit_pill(&app_handle, "idle", "Cancelled");
+                                    continue;
+                                }
 
-                                match res {
+                                match res.unwrap() {
                                     Ok(out) => {
                                         if !out.formatted_text.is_empty() {
-                                            if ctx.has_text_caret {
-                                                let pre_paste_text = window_ctx::read_focused_text();
+                                            if let Some(target) = sess.target.filter(|t| ctx.has_text_caret && t.current()) {
+                                                let pre_paste_text = if private_mode { None } else { window_ctx::read_focused_text() };
                                                 if let Err(e) =
-                                                    paste_text_at_cursor(&out.formatted_text)
+                                                    paste_text_at_cursor(&out.formatted_text, &target, private_mode)
                                                 {
                                                     eprintln!("Paste error: {e}");
                                                     emit_pill(&app_handle, "error", "Paste Blocked");
                                                     continue;
                                                 }
-                                                paste::spawn_post_paste_learn(
+                                                if !private_mode { paste::spawn_post_paste_learn(
+                                                    target,
                                                     out.formatted_text.clone(),
                                                     pre_paste_text,
                                                     ctx.profile.as_str().to_string(),
-                                                );
+                                                ); }
                                                 let msg = format!("Done ({}ms)", out.latency_ms);
                                                 emit_pill_with_text(
                                                     &app_handle,
@@ -544,7 +431,7 @@ fn main() {
                                                 emit_pill_with_text(
                                                     &app_handle,
                                                     "done",
-                                                    "Select a textbox first, then dictate",
+                                                    "Focus changed or unavailable. Copy text manually.",
                                                     Some(&out.formatted_text),
                                                     true,
                                                 );
@@ -565,11 +452,13 @@ fn main() {
                                         eprintln!("Sidecar error: {e}");
                                         if e.contains("Sidecar unreachable") {
                                             if let Ok(mut guard) = app_handle.state::<SharedState>().sidecar.lock() {
-                                                *guard = spawn_sidecar_if_needed();
+                                                if guard.as_mut().and_then(|child| child.try_wait().ok()).flatten().is_some() || guard.is_none() {
+                                                    *guard = spawn_sidecar_if_needed();
+                                                }
                                             }
                                             emit_pill(&app_handle, "error", "Starting AI Engine...");
                                         } else {
-                                            emit_pill(&app_handle, "error", "Sidecar Error");
+                                            emit_pill(&app_handle, "error", if e.contains("Missing audio") { "Incomplete audio - please repeat" } else { "Sidecar Error" });
                                         }
                                         std::thread::sleep(std::time::Duration::from_millis(1200));
                                         emit_pill(&app_handle, "idle", "Ready");

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from formatter import TextFormatter
 from prompts import build_system_prompt
+import server
 from server import _build_stt_hints, _stitch_chunk_texts, app, decode_wav_to_pcm16k, extract_word_corrections
 from storage import LocalFlowStorage
 from vad import SileroVadTrimmer
@@ -81,6 +82,7 @@ def test_formatter_groq_and_ollama_fallback(tmp_path: Path):
     # Groq fails -> falls back to Ollama
     with (
         patch.object(fmt, "_call_groq", new=AsyncMock(side_effect=RuntimeError("timeout"))),
+        patch("formatter._ollama_ready", return_value=True),
         patch.object(fmt, "_call_ollama", new=AsyncMock(return_value="Is the server up?")),
     ):
         out, used = asyncio.run(fmt.format_text("is the server up", app_profile="chat"))
@@ -112,7 +114,7 @@ def test_decode_wav_and_health_endpoint():
     pcm = decode_wav_to_pcm16k(wav_bytes)
     assert pcm.shape == (1600,)
 
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": f"Bearer {server.TOKEN}"})
     resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
@@ -176,8 +178,9 @@ def test_stt_warmup_skips_errors_safely():
 def test_stream_chunk_and_finish_stitching():
     t = np.linspace(0, 0.2, 3200, endpoint=False, dtype=np.float32)
     wav_bytes = make_wav_bytes(np.zeros_like(t))
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": f"Bearer {server.TOKEN}"})
     with (
+        patch("server._ensure_stt_loaded", new=AsyncMock()),
         patch("server._transcribe_wav_bytes", side_effect=[("First part", 2000), ("second part.", 1000)]),
         patch("server.formatter.format_text", new=AsyncMock(return_value=("First part second part.", "fast_clean"))),
     ):
@@ -189,7 +192,7 @@ def test_stream_chunk_and_finish_stitching():
         assert r1.status_code == 200
         r2 = client.post(
             "/stream/finish",
-            data={"session_id": "s-test", "app_name": "Code.exe", "app_profile": "code", "total_audio_ms": 3000},
+            data={"session_id": "s-test", "app_name": "Code.exe", "app_profile": "code", "total_audio_ms": 3000, "expected_chunks": 1},
             files={"audio": ("tail.wav", wav_bytes, "audio/wav")},
         )
         assert r2.status_code == 200

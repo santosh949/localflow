@@ -1,6 +1,9 @@
 node_modules/
 dist/
 src-tauri/target/
+src-tauri/runtime/
+src-tauri/cuda/
+src-tauri/LocalFlow-CUDA.zip
 sidecar/.venv/
 **/__pycache__/
 *.pyc

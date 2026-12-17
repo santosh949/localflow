@@ -1,0 +1,6 @@
+{
+  "bundle": {
+    "windows": {"nsis": {"compression": "zlib"}},
+    "resources": ["../sidecar/*.py", "../sidecar/requirements.txt", "runtime/"]
+  }
+}

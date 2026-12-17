@@ -82,6 +82,19 @@ impl HotkeyStateMachine {
     }
 }
 
+// Escape also invalidates in-flight requests after key release.
+static ESCAPE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    ESCAPE_GENERATION.load(Ordering::Acquire)
+}
+
+pub async fn wait_for_escape(start: u64) {
+    while generation() == start {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 #[cfg(windows)]
 pub fn spawn_hotkey_listener(tx: Sender<HotkeyEvent>) {
     use std::sync::{Mutex, OnceLock};
@@ -120,6 +133,7 @@ pub fn spawn_hotkey_listener(tx: Sender<HotkeyEvent>) {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let msg = wparam.0 as u32;
             if kb.vkCode == 0x1B && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                ESCAPE_GENERATION.fetch_add(1, Ordering::Release);
                 if let Some(lock) = HOOK_CTX.get() {
                     if let Ok(mut ctx) = lock.lock() {
                         if let Some(event) = ctx.sm.on_escape() {
@@ -187,4 +201,17 @@ mod tests {
         assert_eq!(sm.on_key_down(3000), Some(HotkeyEvent::StopListening));
         assert_eq!(sm.state, TriggerState::Idle);
     }
+}
+
+#[tokio::test]
+async fn escape_interrupts_pending_processing() {
+    let before = generation();
+    let cancel = async {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        ESCAPE_GENERATION.fetch_add(1, Ordering::Release);
+    };
+    let (_, result) = tokio::join!(cancel, tokio::time::timeout(
+        std::time::Duration::from_secs(1), wait_for_escape(before)));
+    assert!(result.is_ok());
+    assert_ne!(before, generation());
 }

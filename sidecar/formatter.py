@@ -1,5 +1,6 @@
 """Hybrid AI text formatter: Groq primary (~150ms) with Ollama local fallback."""
 
+import asyncio
 import json
 import os
 import re
@@ -66,6 +67,11 @@ def _is_already_clean(text: str, app_profile: AppProfile) -> bool:
     return text[0].isupper() and text[-1] in ".!?"
 
 
+def _ollama_ready() -> bool:
+    with socket.create_connection(("127.0.0.1", 11434), timeout=0.1):
+        return True
+
+
 class TextFormatter:
     """Applies dictionary/snippet rules and tone/list LLM formatting."""
 
@@ -101,22 +107,41 @@ class TextFormatter:
 
     def _load_config(self) -> dict:
         p = self._config_path()
-        if p.exists():
-            try:
-                return json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
-                return {}
-        return {}
+        if not p.exists():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        from secrets_win import reveal
+        migrated = False
+        for key in ("groq_api_key", "groq_api_key_2"):
+            if key + "_protected" in data:
+                data[key] = reveal(data.pop(key + "_protected"))
+            elif data.get(key):
+                migrated = True
+        if migrated:
+            self._store_config(data)
+        return data
+
+    def _store_config(self, data: dict) -> None:
+        from secrets_win import protect
+        import tempfile
+        p = self._config_path()
+        secured = data.copy()
+        for key in ("groq_api_key", "groq_api_key_2"):
+            value = secured.pop(key, "")
+            if value:
+                secured[key + "_protected"] = protect(value)
+        with tempfile.NamedTemporaryFile(dir=p.parent, mode="w", encoding="utf8", delete=False) as f:
+            json.dump(secured, f)
+        os.replace(f.name, p)
 
     def save_keys(self, key1: str, key2: str) -> None:
-        if key1.strip():
-            self.groq_api_key = key1.strip()
-        if key2.strip():
-            self.groq_api_key_2 = key2.strip()
         data = self._load_config()
-        data["groq_api_key"] = self.groq_api_key
-        data["groq_api_key_2"] = self.groq_api_key_2
-        self._config_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+        for key, value in (("groq_api_key", key1), ("groq_api_key_2", key2)):
+            if value.strip():
+                data[key] = value.strip()
+        self._store_config(data)
+        self.groq_api_key = data.get("groq_api_key", self.groq_api_key)
+        self.groq_api_key_2 = data.get("groq_api_key_2", self.groq_api_key_2)
 
     async def prewarm(self) -> None:
         """Pre-warm TCP/TLS connection to Groq while user is still speaking."""
@@ -161,7 +186,7 @@ class TextFormatter:
                     pass
 
         try:
-            with socket.create_connection(("127.0.0.1", 11434), timeout=0.1):
+            if await asyncio.to_thread(_ollama_ready):
                 formatted = await self._call_ollama(system_prompt, pre)
                 if formatted:
                     return _guard_no_over_deletion(pre, formatted), f"ollama:{self.ollama_model}"

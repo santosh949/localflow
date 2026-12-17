@@ -1,8 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-const SIDECAR = "http://127.0.0.1:8765";
-const APP_VERSION = "2.0.2";
+const session = invoke<[number, string]>("sidecar_session");
+async function localFetch(path: string, options: RequestInit = {}) {
+  const [port, token] = await session;
+  const headers = new Headers(options.headers);
+  headers.set("Authorization", "Bearer " + token);
+  const res = await fetch("http://127.0.0.1:" + port + path, {
+    ...options, headers, redirect: "error", cache: "no-store",
+  });
+  if (!res.ok) throw new Error("LocalFlow service error " + res.status);
+  return res;
+}
+const APP_VERSION = "2.0.3";
 // Set your GitHub repo slug ("username/localflow") to enable automatic update notifications
 const GITHUB_REPO = "santosh949/localflow";
 
@@ -164,6 +174,7 @@ export function Dashboard() {
   const [snippets, setSnippets] = useState<SnippetItem[]>([]);
   const [trigger, setTrigger] = useState("");
   const [expansion, setExpansion] = useState("");
+  const [privateMode, setPrivateMode] = useState(() => localStorage.getItem("lf-private") === "1");
   const [rawMode, setRawMode] = useState(() => localStorage.getItem("lf-raw") === "1");
   const [preferLocal, setPreferLocal] = useState(() => localStorage.getItem("lf-local") === "1");
   const [muteWhileRec, setMuteWhileRec] = useState(() => localStorage.getItem("lf-mute") === "1");
@@ -196,13 +207,13 @@ export function Dashboard() {
   const loadData = async () => {
     try {
       const [h, d, c, s, hl, an, cfg] = await Promise.all([
-        fetch(`${SIDECAR}/history?limit=60&q=${encodeURIComponent(query)}`).then((r) => r.json()),
-        fetch(`${SIDECAR}/dictionary`).then((r) => r.json()),
-        fetch(`${SIDECAR}/learning/candidates`).then((r) => r.json()),
-        fetch(`${SIDECAR}/snippets`).then((r) => r.json()),
-        fetch(`${SIDECAR}/health`).then((r) => r.json()),
-        fetch(`${SIDECAR}/analytics`).then((r) => r.json()),
-        fetch(`${SIDECAR}/config`).then((r) => r.json()),
+        localFetch(`/history?limit=60&q=${encodeURIComponent(query)}`).then((r) => r.json()),
+        localFetch(`/dictionary`).then((r) => r.json()),
+        localFetch(`/learning/candidates`).then((r) => r.json()),
+        localFetch(`/snippets`).then((r) => r.json()),
+        localFetch(`/health`).then((r) => r.json()),
+        localFetch(`/analytics`).then((r) => r.json()),
+        localFetch(`/config`).then((r) => r.json()),
       ]);
       setHistory(h.items || []);
       setDict(d.items || []);
@@ -223,7 +234,7 @@ export function Dashboard() {
       .then((r) => (r.ok ? r.json() : null))
       .then((rel) => {
         const tag = String(rel?.tag_name || "").replace(/^v/, "");
-        if (tag && tag !== APP_VERSION && rel?.html_url) {
+        if (/^\d+\.\d+\.\d+$/.test(tag) && tag.localeCompare(APP_VERSION, "en", { numeric: true }) > 0 && rel?.html_url) {
           setUpdateInfo({ tag: `v${tag}`, url: String(rel.html_url) });
         }
       })
@@ -234,6 +245,7 @@ export function Dashboard() {
     invoke<boolean>("get_autostart").then(setAutostart).catch(() => {});
     invoke("update_settings", {
       rawMode,
+      privateMode,
       preferLocal,
       muteWhileRecording: muteWhileRec,
       audioChime,
@@ -257,14 +269,14 @@ export function Dashboard() {
     if (!simInput.trim() || simBusy) return;
     setSimBusy(true);
     try {
-      const res = await fetch(`${SIDECAR}/format`, {
+      const res = await localFetch(`/format`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: simInput,
           app_profile: simProfile,
           raw_mode: rawMode,
-          prefer_local: preferLocal,
+          prefer_local: privateMode || preferLocal,
         }),
       }).then((r) => r.json());
       setSimOutput(res.formatted_text || "");
@@ -279,7 +291,7 @@ export function Dashboard() {
 
   const addDict = async () => {
     if (!spoken.trim() || !written.trim()) return;
-    await fetch(`${SIDECAR}/dictionary`, {
+    await localFetch(`/dictionary`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ spoken_form: spoken, written_form: written, app_profile: dictProfile }),
@@ -291,7 +303,7 @@ export function Dashboard() {
 
   const saveHistoryCorrection = async (id: number) => {
     if (!editingHistoryText.trim()) return;
-    await fetch(`${SIDECAR}/history/${id}/correct`, {
+    await localFetch(`/history/${id}/correct`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ edited_text: editingHistoryText }),
@@ -307,7 +319,7 @@ export function Dashboard() {
 
   const addSnippet = async () => {
     if (!trigger.trim() || !expansion.trim()) return;
-    await fetch(`${SIDECAR}/snippets`, {
+    await localFetch(`/snippets`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ trigger_phrase: trigger, expansion_text: expansion }),
@@ -321,7 +333,8 @@ export function Dashboard() {
     nextRaw: boolean,
     nextLocal: boolean,
     nextMute = muteWhileRec,
-    nextChime = audioChime
+    nextChime = audioChime,
+    nextPrivate = privateMode
   ) => {
     setRawMode(nextRaw);
     setPreferLocal(nextLocal);
@@ -333,18 +346,21 @@ export function Dashboard() {
     localStorage.setItem("lf-chime", nextChime ? "1" : "0");
     try {
       await invoke("update_settings", {
+        privateMode: nextPrivate,
         rawMode: nextRaw,
         preferLocal: nextLocal,
         muteWhileRecording: nextMute,
         audioChime: nextChime,
       });
+      setPrivateMode(nextPrivate);
+      localStorage.setItem("lf-private", nextPrivate ? "1" : "0");
     } catch {
-      // ignore in browser preview
+      window.alert("Could not apply dictation settings. Restart LocalFlow before dictating.");
     }
   };
 
   const saveGroqKeys = async () => {
-    await fetch(`${SIDECAR}/config`, {
+    await localFetch(`/config`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ groq_api_key: groqKey1, groq_api_key_2: groqKey2 }),
@@ -498,10 +514,10 @@ export function Dashboard() {
               <div className="bento-card">
                 <span className="bento-label">Active Pipeline</span>
                 <div className="bento-val" style={{ fontSize: 16 }}>
-                  {health ? (health.stt_loaded ? (isCuda ? "RTX CUDA Active" : "CPU Fallback") : "Warming CUDA...") : "Offline"}
+                  {health ? (health.stt_loaded ? (isCuda ? "CUDA active" : "CPU Fallback") : "Loading speech model…") : "Offline"}
                 </div>
                 <span className="bento-sub">
-                  {sttLabel} • {health?.groq_configured ? "Groq + Ollama" : "Ollama"}
+                  {sttLabel} • {privateMode ? "Private dictation" : rawMode ? "Raw" : preferLocal || !health?.groq_configured ? "Local formatting" : "Groq with local fallback"}
                 </span>
               </div>
             </div>
@@ -875,7 +891,7 @@ export function Dashboard() {
                     className="icon-btn"
                     aria-label={`Delete ${d.spoken_form}`}
                     onClick={async () => {
-                      await fetch(`${SIDECAR}/dictionary/${d.id}`, { method: "DELETE" });
+                      await localFetch(`/dictionary/${d.id}`, { method: "DELETE" });
                       loadData();
                     }}
                   >
@@ -911,7 +927,7 @@ export function Dashboard() {
                           className="btn btn-primary"
                           style={{ padding: "5px 10px", fontSize: 12 }}
                           onClick={async () => {
-                            await fetch(`${SIDECAR}/learning/candidates/${c.id}/promote`, { method: "POST" });
+                            await localFetch(`/learning/candidates/${c.id}/promote`, { method: "POST" });
                             loadData();
                           }}
                         >
@@ -921,7 +937,7 @@ export function Dashboard() {
                           className="icon-btn"
                           aria-label={`Dismiss ${c.spoken_form}`}
                           onClick={async () => {
-                            await fetch(`${SIDECAR}/learning/candidates/${c.id}`, { method: "DELETE" });
+                            await localFetch(`/learning/candidates/${c.id}`, { method: "DELETE" });
                             loadData();
                           }}
                         >
@@ -990,7 +1006,7 @@ export function Dashboard() {
                     className="icon-btn"
                     aria-label={`Delete ${s.trigger_phrase}`}
                     onClick={async () => {
-                      await fetch(`${SIDECAR}/snippets/${s.id}`, { method: "DELETE" });
+                      await localFetch(`/snippets/${s.id}`, { method: "DELETE" });
                       loadData();
                     }}
                   >
@@ -1074,6 +1090,18 @@ export function Dashboard() {
               </div>
             </div>
 
+            <div className="group-label">Dictation privacy</div>
+            <div className="group-card">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <h4>Private dictation</h4>
+                  <p>Keep formatting local. Skip history and correction learning for new dictations. Existing entries stay saved.</p>
+                </div>
+                <button className={privateMode ? "switch on" : "switch"}
+                  role="switch" aria-checked={privateMode} aria-label="Private dictation"
+                  onClick={() => syncSettings(rawMode, preferLocal, muteWhileRec, audioChime, !privateMode)} />
+              </div>
+            </div>
             <div className="group-label">AI Formatting</div>
             <div className="group-card">
               <div className="setting-row">
@@ -1132,7 +1160,7 @@ export function Dashboard() {
               </div>
               <div className="setting-row">
                 <div className="setting-info">
-                  <p>Stored locally in %APPDATA%/LocalFlow/config.json</p>
+                  <p>Encrypted for your Windows account with DPAPI</p>
                 </div>
                 <button className="btn btn-primary" onClick={saveGroqKeys}>
                   {keysSaved ? "Saved!" : "Save Keys"}
@@ -1188,14 +1216,14 @@ export function Dashboard() {
                   <h4>Formatting Pipeline</h4>
                   <p>App-aware tone (Code / Chat / Email) + automatic list & question detection</p>
                 </div>
-                <span className="chip">{health?.groq_configured ? "Groq + Ollama" : "Ollama"}</span>
+                <span className="chip">{privateMode ? "Private dictation" : rawMode ? "Raw" : preferLocal || !health?.groq_configured ? "Local formatting" : "Groq with local fallback"}</span>
               </div>
               <div className="setting-row">
                 <div className="setting-info">
                   <h4>Native Shell</h4>
                   <p>Tauri v2 (Rust) • WH_KEYBOARD_LL • WASAPI • Win32 SendInput</p>
                 </div>
-                <span className="chip">v2.0.2</span>
+                <span className="chip">v2.0.3</span>
               </div>
             </div>
           </div>

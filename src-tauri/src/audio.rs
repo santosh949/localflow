@@ -71,7 +71,7 @@ impl AudioRecorder {
     ) -> Option<Vec<u8>> {
         let min_samples = (src_rate as usize * min_ms as usize) / 1000;
         let max_samples = (src_rate as usize * max_ms as usize) / 1000;
-        let tail_len = (src_rate as usize * 240) / 1000; // 240ms sentence pause window
+        let tail_len = (src_rate as usize * 200) / 1000; // 200ms sentence pause window
 
         let raw = {
             let mut guard = samples.lock().ok()?;
@@ -86,10 +86,10 @@ impl AudioRecorder {
             } else {
                 (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt()
             };
-            if !at_max && rms >= 0.012 {
+            if !at_max && rms >= 0.004 {
                 return None; // Wait for natural pause between clauses
             }
-            let overlap = ((src_rate as usize * 160) / 1000).min(guard.len());
+            let overlap = ((src_rate as usize * 80) / 1000).min(guard.len());
             let keep_tail = guard[guard.len() - overlap..].to_vec();
             let drained = std::mem::take(&mut *guard);
             *guard = keep_tail;
@@ -178,6 +178,18 @@ fn resample_lanczos(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_waits_for_pause_and_keeps_overlap() {
+        let samples = Arc::new(Mutex::new(vec![0.02f32; 160000]));
+        assert!(AudioRecorder::drain_wav16k_on_silence(&samples, 16000, 10000, 20000).is_none());
+        samples.lock().unwrap().extend(vec![0.0; 3200]);
+        let chunk = AudioRecorder::drain_wav16k_on_silence(&samples, 16000, 10000, 20000).unwrap();
+        assert_eq!(chunk.len(), 44 + 163200 * 2);
+        assert_eq!(samples.lock().unwrap().len(), 1280);
+        *samples.lock().unwrap() = vec![0.1f32; 320000];
+        assert!(AudioRecorder::drain_wav16k_on_silence(&samples, 16000, 10000, 20000).is_some());
+    }
 
     #[test]
     fn lanczos_downsamples_48k_to_16k_cleanly() {

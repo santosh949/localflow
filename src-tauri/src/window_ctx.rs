@@ -109,6 +109,7 @@ pub fn read_focused_text() -> Option<String> {
             let uia: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let el = uia.GetFocusedElement().ok()?;
+            if el.CurrentIsPassword().ok()?.as_bool() { return None; }
             if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
                 if let Ok(range) = tp.DocumentRange() {
                     if let Ok(bstr) = range.GetText(1500) {

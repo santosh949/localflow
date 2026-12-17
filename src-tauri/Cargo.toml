@@ -1,6 +1,6 @@
 [package]
 name = "localflow"
-version = "2.0.2"
+version = "2.0.3"
 description = "Local-first Windows voice dictation and AI formatting app"
 authors = ["Santhosh"]
 edition = "2021"
@@ -9,6 +9,7 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+uuid = { version = "1", features = ["v4"] }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,6 +23,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_System_Ole",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Threading",

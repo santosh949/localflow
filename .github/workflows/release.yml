@@ -26,13 +26,38 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.1"
+
+      - name: Test and package runtime
+        shell: pwsh
+        run: |
+          uv python install 3.12.13
+          if ($LASTEXITCODE) { exit 1 }
+          ./scripts/prepare-runtime.ps1 -WithCuda
+          $env:PYTHONPATH = "$PWD/sidecar"
+          uv run --no-project --python 3.12.13 --with-requirements sidecar/windows.lock --with pytest python -m pytest sidecar/tests -q
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item Env:PYTHONPATH
+          npm run build
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+
       - name: Build & Publish Windows Installer
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          args: --config src-tauri/tauri.release.conf.json
           tagName: ${{ github.ref_name }}
           releaseName: "LocalFlow v__VERSION__"
           releaseBody: "Download `LocalFlow_x64-setup.exe` below and double-click to install."
           releaseDraft: false
           prerelease: false
+
+      - name: Attach optional CUDA runtime
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" src-tauri/LocalFlow-CUDA.zip --clobber

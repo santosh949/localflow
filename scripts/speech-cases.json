@@ -1,0 +1,6 @@
+[
+  {"profile":"code","rate":0,"text":"Please send the project report before Friday morning."},
+  {"profile":"default","rate":1,"text":"The quick brown fox jumps over the lazy dog."},
+  {"profile":"chat","rate":2,"text":"Are you free for lunch tomorrow?"},
+  {"profile":"email","rate":-1,"text":"Thank you for your help with the new design."}
+]

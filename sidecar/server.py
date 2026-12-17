@@ -1,6 +1,8 @@
 """FastAPI localhost server for LocalFlow STT + AI formatting."""
 
 import asyncio
+import secrets
+from fastapi.responses import JSONResponse
 import difflib
 import io
 import os
@@ -35,15 +37,30 @@ formatter = TextFormatter(storage=storage)
 _STREAM_SESSIONS: dict[str, dict[int, str]] = {}
 
 
+TOKEN = os.environ.pop("LOCALFLOW_TOKEN", "") or secrets.token_hex(32)
+_LAST_SEEN: dict[str, float] = {}
+
+
+def discard_session(sid: str):
+    _LAST_SEEN.pop(sid, None)
+    return _STREAM_SESSIONS.pop(sid, {})
+
+
+def expire_sessions():
+    for sid, stamp in list(_LAST_SEEN.items()):
+        if time.monotonic() - stamp > 600:
+            discard_session(sid)
+
+
 IDLE_UNLOAD_SECONDS = 300  # 5 minutes
 _LOAD_TASK: asyncio.Task | None = None
+_ENGINE = asyncio.Lock()
 
 
 async def _background_load_stt() -> None:
     try:
         await asyncio.to_thread(stt.load)
         await asyncio.to_thread(stt.warmup)
-        await formatter.prewarm()
     except FileNotFoundError:
         pass
     except Exception:
@@ -51,12 +68,8 @@ async def _background_load_stt() -> None:
 
 
 async def _ensure_stt_loaded() -> None:
-    global _LOAD_TASK
-    if stt.is_loaded:
-        return
     if _LOAD_TASK is not None and not _LOAD_TASK.done():
-        await _LOAD_TASK
-        return
+        await asyncio.shield(_LOAD_TASK)
     if not stt.is_loaded:
         await asyncio.to_thread(stt.load)
 
@@ -64,8 +77,10 @@ async def _ensure_stt_loaded() -> None:
 async def _idle_unload_loop() -> None:
     while True:
         await asyncio.sleep(30)
-        if stt.is_loaded and (time.monotonic() - stt.last_used_at) > IDLE_UNLOAD_SECONDS:
-            stt.unload()
+        expire_sessions()
+        async with _ENGINE:
+            if stt.is_loaded and (time.monotonic() - stt.last_used_at) > IDLE_UNLOAD_SECONDS:
+                await asyncio.to_thread(stt.unload)
 
 
 @asynccontextmanager
@@ -82,11 +97,26 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="LocalFlow Sidecar", version="0.1.0", lifespan=lifespan)
+
+@app.middleware("http")
+async def authenticate(request, call_next):
+    supplied = request.headers.get("authorization", "").encode()
+    if not secrets.compare_digest(supplied, ("Bearer " + TOKEN).encode()):
+        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(request)
+
+
+@app.post("/stream/cancel")
+async def cancel(session_id: str = Form(...)):
+    discard_session(session_id)
+    return {"ok": True}
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://tauri.localhost", "https://tauri.localhost", "http://localhost:1420"],
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -209,13 +239,12 @@ def _build_stt_hints(app_profile: AppProfile = "default") -> tuple[str, str | No
         if d.get("app_profile", "all") in ("all", app_profile)
     ]
     if app_profile == "code":
-        terms = list(dict.fromkeys(_CODE_HOTWORDS + dict_terms))[:60]
-        prompt = "Technical software engineering dictation: " + ", ".join(terms[:30]) + "."
+        terms = list(dict.fromkeys(dict_terms[:4] + _CODE_HOTWORDS))[:8]
+        prompt = "Technical dictation."
         hotwords = ", ".join(terms) if terms else None
         return prompt, hotwords
-    terms = list(dict.fromkeys(["LocalFlow"] + dict_terms))[:40]
-    prompt = "Natural everyday dictation: " + ", ".join(terms[:20]) + "."
-    hotwords = ", ".join(dict_terms[:30]) if dict_terms else None
+    prompt = "Natural everyday dictation: LocalFlow."
+    hotwords = ", ".join(dict_terms[:8]) if dict_terms else None
     return prompt, hotwords
 
 
@@ -247,6 +276,7 @@ async def transcribe_audio(
     app_profile: AppProfile = Form("default"),
     raw_mode: bool = Form(False),
     prefer_local: bool = Form(False),
+    private_mode: bool = Form(False),
     total_audio_ms: int = Form(0),
 ):
     t0 = time.perf_counter()
@@ -263,18 +293,19 @@ async def transcribe_audio(
     audio_ms = int((len(trimmed) / 16000.0) * 1000)
 
     try:
-        await _ensure_stt_loaded()
-        prompt_hint, hotwords = _build_stt_hints(app_profile)
-        raw_text = stt.transcribe(trimmed, initial_prompt=prompt_hint, hotwords=hotwords)
+        async with _ENGINE:
+            await _ensure_stt_loaded()
+            prompt_hint, hotwords = _build_stt_hints(app_profile)
+            raw_text = await asyncio.to_thread(stt.transcribe, trimmed, initial_prompt=prompt_hint, hotwords=hotwords)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     formatted_text, formatter_used = await formatter.format_text(
-        raw_text, app_profile=app_profile, raw_mode=raw_mode, prefer_local=prefer_local
+        raw_text, app_profile=app_profile, raw_mode=raw_mode, prefer_local=private_mode or prefer_local
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
-    if formatted_text:
+    if formatted_text and not private_mode:
         storage.add_history(
             app_name=app_name,
             app_profile=app_profile,
@@ -321,15 +352,18 @@ async def stream_chunk(
     audio: UploadFile = File(...),
 ):
     wav_bytes = await audio.read()
+    _LAST_SEEN[session_id] = time.monotonic()
     sess = _STREAM_SESSIONS.setdefault(session_id, {})
     prev_context = " ".join(sess[k] for k in sorted(sess.keys()) if k < chunk_index and sess[k])
     try:
-        await _ensure_stt_loaded()
-        text, _ = _transcribe_wav_bytes(wav_bytes, prev_context=prev_context, app_profile=app_profile)
+        async with _ENGINE:
+            await _ensure_stt_loaded()
+            text, _ = await asyncio.to_thread(
+                _transcribe_wav_bytes, wav_bytes, prev_context=prev_context, app_profile=app_profile
+            )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if text:
-        sess[chunk_index] = text
+    sess[chunk_index] = text
     return {"ok": True, "text": text}
 
 
@@ -340,11 +374,15 @@ async def stream_finish(
     app_profile: AppProfile = Form("default"),
     raw_mode: bool = Form(False),
     prefer_local: bool = Form(False),
+    private_mode: bool = Form(False),
+    expected_chunks: int = Form(..., ge=0),
     total_audio_ms: int = Form(0),
     audio: UploadFile | None = File(None),
 ):
     t0 = time.perf_counter()
-    chunks = _STREAM_SESSIONS.pop(session_id, {})
+    chunks = discard_session(session_id)
+    if len(chunks) != expected_chunks or any(i not in chunks for i in range(expected_chunks)):
+        raise HTTPException(409, "Missing audio chunks; repeat dictation")
     ordered = [chunks[k] for k in sorted(chunks.keys()) if chunks[k]]
     prev_context = " ".join(ordered)
     tail_text = ""
@@ -353,10 +391,11 @@ async def stream_finish(
         wav_bytes = await audio.read()
         if len(wav_bytes) > 44:
             try:
-                await _ensure_stt_loaded()
-                tail_text, tail_ms = _transcribe_wav_bytes(
-                    wav_bytes, prev_context=prev_context, app_profile=app_profile
-                )
+                async with _ENGINE:
+                    await _ensure_stt_loaded()
+                    tail_text, tail_ms = await asyncio.to_thread(
+                        _transcribe_wav_bytes, wav_bytes, prev_context=prev_context, app_profile=app_profile
+                    )
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -368,11 +407,11 @@ async def stream_finish(
         return {"raw_text": "", "formatted_text": "", "latency_ms": 0, "formatter_used": "silence"}
 
     formatted_text, formatter_used = await formatter.format_text(
-        raw_text, app_profile=app_profile, raw_mode=raw_mode, prefer_local=prefer_local
+        raw_text, app_profile=app_profile, raw_mode=raw_mode, prefer_local=private_mode or prefer_local
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
-    if formatted_text:
+    if formatted_text and not private_mode:
         storage.add_history(
             app_name=app_name,
             app_profile=app_profile,
@@ -599,4 +638,4 @@ def correct_history_and_learn(history_id: int, body: HistoryCorrectionIn):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8765, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=int(os.environ["LOCALFLOW_PORT"]), access_log=False, log_level="warning")
